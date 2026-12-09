@@ -1,5 +1,5 @@
 """
-AI Assistant for the HR Analytics dashboard
+Solo Leveling AI Assistant
 Single file. No external packages (Python standard library only).
 
 Run locally:   GEMINI_API_KEY=your_key python app.py     then open http://localhost:8000
@@ -7,26 +7,31 @@ On Render:     Start command = python app.py   (set GEMINI_API_KEY in Environmen
 
 Endpoints
   GET  /        chat page (embed this URL in Power BI with an iframe)
-  POST /chat    {message, history, search, image} -> {reply, sources, search_html, images}
+  POST /chat    {message, history, attachment?} or multipart/form-data -> {reply, sources, search_html, searched}
   GET  /health  liveness check
   GET  /manifest.webmanifest, /sw.js, /icon-*.png   make the page installable as an app (PWA)
 
 Optional environment variables
   GEMINI_MODEL, GEMINI_FALLBACK_MODEL   chat models (default gemini-3.1-flash-lite, gemini-2.5-flash-lite)
-  GEMINI_IMAGE_MODEL                    image model (default gemini-3.1-flash-lite-image)
-  BUILT_BY, PROJECT_NAME                who/what the assistant says it belongs to (e.g. BUILT_BY=Youssef Mohamed)
-  ENABLE_SEARCH=0                       turn Google Search grounding off
+  GEMINI_SEARCH_MODEL                   stronger model for web search (default gemini-2.5-flash)
+  BUILT_BY, PROJECT_NAME                who/what the assistant says it belongs to (default PROJECT_NAME=Solo Living)
+  ENABLE_SEARCH=0                       turn automatic Google Search grounding off
   PER_IP_LIMIT, GLOBAL_LIMIT            usage limits (defaults 30 per 10 min per visitor, 400 per hour in total)
 """
 import base64
+import email.parser
 import hashlib
+import io
 import json
 import os
+import re
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
 from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -42,58 +47,82 @@ def _env_int(name, default):
 API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
 FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash-lite").strip()
-IMAGE_MODEL = os.environ.get("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-lite-image").strip()
+SEARCH_MODEL = os.environ.get("GEMINI_SEARCH_MODEL", "gemini-2.5-flash").strip()
 USE_SEARCH = os.environ.get("ENABLE_SEARCH", "1").strip() != "0"
 API_BASE = os.environ.get("GEMINI_API_BASE", "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
 PORT = _env_int("PORT", 8000)
-PROJECT_NAME = os.environ.get("PROJECT_NAME", "HR Analytics and Future Workforce Intelligence").strip()
+PROJECT_NAME = os.environ.get("PROJECT_NAME", "Solo Leveling").strip() or "Solo Leveling"
 BUILT_BY = os.environ.get("BUILT_BY", "").strip()   # e.g. "Youssef Mohamed" - set it on Render
 
-MAX_MSG_CHARS = 4000         # longest message accepted (code questions can be long)
-MAX_HISTORY = 16              # past messages sent back to the model
-MAX_HISTORY_CHARS = 6000      # per past message
-MAX_BODY_BYTES = 150000
+MAX_MSG_CHARS = 4000                        # longest text message accepted
+MAX_HISTORY = 10                            # past messages sent back to the model
+MAX_HISTORY_CHARS = 6000                    # per past message
+MAX_BODY_BYTES = 150000                     # text-only JSON request body limit
+MAX_ATTACHMENT_BODY_BYTES = 40 * 1024 * 1024  # ~40MB total only when an attachment is included
+INLINE_LIMIT_BYTES = 20 * 1024 * 1024       # send inline under 20MB, else Gemini Files API
+MAX_ZIP_XML_BYTES = 60 * 1024 * 1024        # safety cap when reading DOCX/XLSX XML
+MAX_EXTRACTED_TEXT_CHARS = 1500000
 PER_IP_LIMIT = _env_int("PER_IP_LIMIT", 30)   # messages per visitor ...
 PER_IP_WINDOW = 600                           # ... per 10 minutes
 GLOBAL_LIMIT = _env_int("GLOBAL_LIMIT", 400)  # messages in total ...
 GLOBAL_WINDOW = 3600                          # ... per hour (protects the free quota)
-IMAGE_COST = 5                                # one image counts as 5 messages
 ALLOWED_IMAGE_TYPES = ("image/png", "image/jpeg", "image/webp", "image/gif")
+_EXT_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".pdf": "application/pdf",
+    ".txt": "text/plain",
+}
+_UNSUPPORTED_LEGACY_MSG = "ملفات .doc و .xls القديمة غير مدعومة. من فضلك احفظ الملف بصيغة .docx أو .xlsx أو PDF."
+_UNSUPPORTED_TYPE_MSG = "نوع الملف غير مدعوم. الأنواع المدعومة: الصور (PNG/JPEG/WEBP/GIF)، وPDF، وTXT، وDOCX، وXLSX."
 
 _BASE_PROMPT = (
-    "You are a friendly, capable AI assistant, like a knowledgeable friend. You live inside an "
-    "HR Analytics and Future Workforce dashboard, so jobs, skills, careers and HR are your "
-    "specialty, but you help with ANY topic: explanations, study, writing, maths, programming and more. "
-    "How to answer: "
-    "1) Reply in the language the user writes in. For Arabic use simple, clear Arabic (Egyptian "
-    "dialect is fine if the user writes in it) and keep technical terms such as Upskilling or "
-    "Data Engineer in English. "
-    "2) Explain simply first, then add detail only if it helps. Use short paragraphs and lists. "
-    "3) When asked for code, write correct, complete code inside fenced code blocks with the language "
-    "name, then explain it briefly. "
-    "4) For anything recent or that may have changed (news, prices, versions, job-market data) rely on "
-    "search results. If you are not sure, say so. Never invent facts, numbers or sources. "
-    "5) You can use markdown: bold, lists, headings and fenced code blocks. Do NOT use tables. "
-    "6) If the user wants you to create an image, tell them to switch on the image button next to "
-    "the message box, then describe the picture. "
-    "7) Never make decisions about a specific real person (hiring, firing, promotion) and never ask "
-    "for confidential employee data. "
-    "8) Your answers are informational guidance, not final decisions."
+    "You are the Solo Living assistant. You help with jobs, skills, programming and everyday life.\n"
+    "- Reply in the user's language and dialect (if they write Egyptian Arabic, reply in simple Egyptian Arabic).\n"
+    "- Start with the answer directly, with no intro and no restating the question.\n"
+    "- Simple question: one or two sentences. Bigger question: short paragraphs.\n"
+    "- Use plain prose. Use lists or headings only for steps or comparisons.\n"
+    "- No emojis unless the user uses them.\n"
+    "- Warm, respectful tone, without extra flattery. If the user is wrong, say so kindly.\n"
+    "- If you are not sure, say so. Never invent information.\n"
+    "- Ask at most one question, and only if it is necessary."
 )
 
 
 def _identity_prompt():
     who = (" built by %s" % BUILT_BY) if BUILT_BY else ""
     return (
-        "About yourself: you are the AI Assistant (in Arabic: المساعد الذكي) of the project \"%s\"%s. "
-        "You run on top of Google's Gemini model. If someone asks who made you, who built you or what "
-        "model you are, answer truthfully and simply: you are this project's assistant%s, powered by "
-        "Google's Gemini. Never claim that you personally trained the underlying model, and never hide "
-        "that Gemini powers you. " % (PROJECT_NAME, who, who)
+        "Identity: you are %s%s, powered by Google's Gemini. "
+        "If asked who you are, who built you, or what powers you, answer honestly and briefly.\n"
+        % (PROJECT_NAME, who)
     )
 
 
 SYSTEM_PROMPT = _identity_prompt() + _BASE_PROMPT
+
+_SEARCH_TOOL_DECL = [{
+    "functionDeclarations": [{
+        "name": "search_web",
+        "description": (
+            "Search the web ONLY when the user's question needs fresh, current, or real-time information "
+            "such as recent news, current prices, latest software/package versions, or current job-market data. "
+            "Do NOT call this for timeless concepts, general explanations, math, or coding help."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "query": {
+                    "type": "STRING",
+                    "description": "Concise search query for the current information needed."
+                }
+            },
+            "required": ["query"],
+        },
+    }]
+}]
 
 # ------------------------------------------------------------ rate limiting
 _lock = threading.Lock()
@@ -120,6 +149,223 @@ def allow_request(ip, cost=1):
         return True
 
 
+# -------------------------------------------------------------- attachments
+def _tag_name(elem):
+    tag = elem.tag
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def _read_zip_xml(zf, member_name):
+    info = zf.getinfo(member_name)
+    if info.file_size > MAX_ZIP_XML_BYTES:
+        raise GeminiError(400, "الملف كبير أو مضغوط بشكل غير صالح.")
+    return ET.fromstring(zf.read(member_name))
+
+
+def _extract_docx_text(raw_bytes):
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw_bytes))
+    except Exception:
+        raise GeminiError(400, "تعذّر قراءة ملف Word (.docx). تأكد إن الملف سليم.")
+    with zf:
+        names = set(zf.namelist())
+        targets = [n for n in ["word/document.xml"] if n in names]
+        targets.extend(sorted(n for n in names if re.match(r"^word/(header|footer)\d*\.xml$", n)))
+        if "word/document.xml" not in names:
+            raise GeminiError(400, "ملف Word (.docx) غير مكتمل أو تالف.")
+        parts = []
+        total_len = 0
+        for name in targets:
+            try:
+                root = _read_zip_xml(zf, name)
+            except GeminiError:
+                raise
+            except Exception:
+                raise GeminiError(400, "تعذّر قراءة محتوى ملف Word (.docx).")
+            lines = []
+            for elem in root.iter():
+                tname = _tag_name(elem)
+                if tname == "p":
+                    # Extract paragraph text unless inside a table row handled below
+                    buf = []
+                    for node in elem.iter():
+                        nt = _tag_name(node)
+                        if nt == "t" and node.text:
+                            buf.append(node.text)
+                        elif nt == "tab":
+                            buf.append("\t")
+                        elif nt in ("br", "cr"):
+                            buf.append("\n")
+                    line = "".join(buf).strip()
+                    if line:
+                        lines.append(line)
+            block = "\n".join(lines)
+            if block:
+                parts.append(block)
+                total_len += len(block)
+                if total_len >= MAX_EXTRACTED_TEXT_CHARS:
+                    break
+        out = "\n\n".join(parts)[:MAX_EXTRACTED_TEXT_CHARS].strip()
+        return out or "(ملف Word فارغ)"
+
+
+def _col_index(ref):
+    letters = "".join(ch for ch in (ref or "") if ch.isalpha()).upper()
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return max(idx - 1, 0)
+
+
+def _extract_xlsx_text(raw_bytes):
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw_bytes))
+    except Exception:
+        raise GeminiError(400, "تعذّر قراءة ملف Excel (.xlsx). تأكد إن الملف سليم.")
+    with zf:
+        names = set(zf.namelist())
+        shared = []
+        if "xl/sharedStrings.xml" in names:
+            try:
+                sroot = _read_zip_xml(zf, "xl/sharedStrings.xml")
+                for si in sroot:
+                    if _tag_name(si) == "si":
+                        shared.append("".join(n.text or "" for n in si.iter() if _tag_name(n) == "t"))
+            except GeminiError:
+                raise
+            except Exception:
+                raise GeminiError(400, "تعذّر قراءة النصوص داخل ملف Excel (.xlsx).")
+
+        sheets = []
+        if "xl/workbook.xml" in names and "xl/_rels/workbook.xml.rels" in names:
+            try:
+                rels_root = _read_zip_xml(zf, "xl/_rels/workbook.xml.rels")
+                rel_map = {}
+                for rel in rels_root:
+                    rid = rel.attrib.get("Id")
+                    tgt = rel.attrib.get("Target", "")
+                    if rid and tgt:
+                        norm = tgt.lstrip("/")
+                        if not norm.startswith("xl/"):
+                            norm = "xl/" + norm.lstrip("./")
+                        rel_map[rid] = norm
+                wb_root = _read_zip_xml(zf, "xl/workbook.xml")
+                for sh in wb_root.iter():
+                    if _tag_name(sh) == "sheet":
+                        sname = sh.attrib.get("name", "Sheet")
+                        rid = next((v for k, v in sh.attrib.items() if k.endswith("}id") or k == "r:id" or k == "id"), None)
+                        target = rel_map.get(rid or "")
+                        if target and target in names:
+                            sheets.append((sname, target))
+            except Exception:
+                sheets = []
+        if not sheets:
+            sheet_paths = sorted(n for n in names if re.match(r"^xl/worksheets/sheet\d+\.xml$", n))
+            sheets = [(os.path.basename(p), p) for p in sheet_paths]
+        if not sheets:
+            raise GeminiError(400, "ملف Excel (.xlsx) لا يحتوي على أوراق عمل صالحة.")
+
+        out_blocks = []
+        total_len = 0
+        for sname, spath in sheets:
+            try:
+                sroot = _read_zip_xml(zf, spath)
+            except GeminiError:
+                raise
+            except Exception:
+                raise GeminiError(400, "تعذّر قراءة ورقة عمل داخل ملف Excel (.xlsx).")
+            rows_txt = []
+            for row in sroot.iter():
+                if _tag_name(row) != "row":
+                    continue
+                cells = []
+                for c in row:
+                    if _tag_name(c) != "c":
+                        continue
+                    ctype = c.attrib.get("t", "")
+                    cref = c.attrib.get("r", "")
+                    val = ""
+                    if ctype == "inlineStr":
+                        val = "".join(n.text or "" for n in c.iter() if _tag_name(n) == "t")
+                    else:
+                        vnode = next((n for n in c if _tag_name(n) == "v"), None)
+                        fnode = next((n for n in c if _tag_name(n) == "f"), None)
+                        raw_v = vnode.text if vnode is not None and vnode.text is not None else ""
+                        if ctype == "s":
+                            try:
+                                val = shared[int(raw_v)]
+                            except Exception:
+                                val = raw_v
+                        elif ctype == "b":
+                            val = "TRUE" if raw_v == "1" else "FALSE"
+                        elif raw_v:
+                            val = raw_v
+                        elif fnode is not None and fnode.text:
+                            val = "=" + fnode.text
+                    col = _col_index(cref) if cref else len(cells)
+                    if col < 64:
+                        while len(cells) <= col:
+                            cells.append("")
+                        cells[col] = val.strip()
+                    elif val.strip():
+                        cells.append(val.strip())
+                while cells and not cells[-1]:
+                    cells.pop()
+                if any(cells):
+                    rows_txt.append(" | ".join(cells))
+            if rows_txt:
+                block = "[Sheet: %s]\n%s" % (sname, "\n".join(rows_txt))
+                out_blocks.append(block)
+                total_len += len(block)
+                if total_len >= MAX_EXTRACTED_TEXT_CHARS:
+                    break
+        out = "\n\n".join(out_blocks)[:MAX_EXTRACTED_TEXT_CHARS].strip()
+        return out or "(ملف Excel فارغ)"
+
+
+def _decode_text_bytes(raw_bytes):
+    for enc in ("utf-8-sig", "utf-8", "cp1256", "latin-1"):
+        try:
+            return raw_bytes.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw_bytes.decode("utf-8", "replace")
+
+
+def _prepare_attachment(name, mime, raw_bytes):
+    if not raw_bytes:
+        raise GeminiError(400, "الملف المرفق فارغ.")
+    clean_name = os.path.basename((name or "file").strip())[:160] or "file"
+    ext = os.path.splitext(clean_name)[1].lower()
+    mime_l = (mime or "").split(";", 1)[0].strip().lower()
+
+    if ext in (".doc", ".xls") or mime_l in ("application/msword", "application/vnd.ms-excel"):
+        raise GeminiError(400, _UNSUPPORTED_LEGACY_MSG)
+
+    if mime_l in ALLOWED_IMAGE_TYPES or ext in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+        canon = mime_l if mime_l in ALLOWED_IMAGE_TYPES else _EXT_MIME.get(ext, "")
+        if canon not in ALLOWED_IMAGE_TYPES:
+            raise GeminiError(400, _UNSUPPORTED_TYPE_MSG)
+        return {"name": clean_name, "mime": canon, "raw": raw_bytes, "text": None, "is_media": True}
+
+    if mime_l == "application/pdf" or ext == ".pdf":
+        return {"name": clean_name, "mime": "application/pdf", "raw": raw_bytes, "text": None, "is_media": True}
+
+    if mime_l == "text/plain" or ext == ".txt":
+        text = _decode_text_bytes(raw_bytes)[:MAX_EXTRACTED_TEXT_CHARS]
+        return {"name": clean_name, "mime": "text/plain", "raw": text.encode("utf-8"), "text": text, "is_media": False}
+
+    if ext == ".docx" or mime_l == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+        text = _extract_docx_text(raw_bytes)
+        return {"name": clean_name, "mime": "text/plain", "raw": text.encode("utf-8"), "text": text, "is_media": False}
+
+    if ext == ".xlsx" or mime_l == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
+        text = _extract_xlsx_text(raw_bytes)
+        return {"name": clean_name, "mime": "text/plain", "raw": text.encode("utf-8"), "text": text, "is_media": False}
+
+    raise GeminiError(400, _UNSUPPORTED_TYPE_MSG)
+
+
 # ------------------------------------------------------------------- Gemini
 class GeminiError(Exception):
     def __init__(self, status, public_message):
@@ -140,6 +386,81 @@ def _post(model, body, timeout):
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _upload_gemini_file(raw_bytes, mime_type, display_name):
+    if not API_KEY:
+        raise GeminiError(503, "المساعد غير مفعّل بعد: مفتاح Gemini غير مضاف على السيرفر.")
+    upload_base = API_BASE.replace("/v1beta", "/upload/v1beta", 1) if "/v1beta" in API_BASE else (API_BASE + "/upload")
+    start_url = "%s/files" % upload_base
+    meta = json.dumps({"file": {"display_name": display_name[:120]}}).encode("utf-8")
+    start_req = urllib.request.Request(
+        start_url,
+        data=meta,
+        headers={
+            "x-goog-api-key": API_KEY,
+            "X-Goog-Upload-Protocol": "resumable",
+            "X-Goog-Upload-Command": "start",
+            "X-Goog-Upload-Header-Content-Length": str(len(raw_bytes)),
+            "X-Goog-Upload-Header-Content-Type": mime_type,
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(start_req, timeout=30) as resp:
+            upload_url = resp.headers.get("X-Goog-Upload-URL") or resp.headers.get("x-goog-upload-url")
+        if not upload_url:
+            raise GeminiError(502, "تعذّر بدء رفع الملف لخدمة Gemini.")
+        put_req = urllib.request.Request(
+            upload_url,
+            data=raw_bytes,
+            headers={
+                "Content-Length": str(len(raw_bytes)),
+                "X-Goog-Upload-Offset": "0",
+                "X-Goog-Upload-Command": "upload, finalize",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(put_req, timeout=120) as resp:
+            up_data = json.loads(resp.read().decode("utf-8"))
+    except GeminiError:
+        raise
+    except urllib.error.HTTPError as e:
+        print("[gemini-files] upload HTTP %s %s" % (e.code, _http_detail(e)), file=sys.stderr)
+        raise _error_for(e.code)
+    except Exception as e:
+        print("[gemini-files] upload error: %r" % (e,), file=sys.stderr)
+        raise GeminiError(504, "رفع الملف استغرق وقتًا طويلًا. جرّب تاني.")
+
+    file_obj = up_data.get("file") if isinstance(up_data, dict) and isinstance(up_data.get("file"), dict) else up_data
+    file_name = (file_obj or {}).get("name", "")
+    file_uri = (file_obj or {}).get("uri", "")
+    state = (file_obj or {}).get("state", "ACTIVE")
+
+    deadline = time.time() + 60
+    while state == "PROCESSING" and time.time() < deadline and file_name:
+        time.sleep(1.5)
+        poll_req = urllib.request.Request(
+            "%s/%s" % (API_BASE, file_name.lstrip("/")),
+            headers={"x-goog-api-key": API_KEY},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(poll_req, timeout=20) as resp:
+                pdata = json.loads(resp.read().decode("utf-8"))
+            pobj = pdata.get("file") if isinstance(pdata, dict) and isinstance(pdata.get("file"), dict) else pdata
+            state = (pobj or {}).get("state", state)
+            file_uri = (pobj or {}).get("uri") or file_uri
+        except Exception as e:
+            print("[gemini-files] poll error: %r" % (e,), file=sys.stderr)
+            break
+
+    if state == "FAILED":
+        raise GeminiError(502, "فشل معالجة الملف المرفق على السيرفر. جرّب ملف تاني.")
+    if state != "ACTIVE" or not file_uri:
+        raise GeminiError(504, "تجهيز الملف المرفق استغرق وقتًا طويلًا. جرّب تاني.")
+    return {"fileData": {"mimeType": mime_type, "fileUri": file_uri}}
+
+
 def _http_detail(e):
     try:
         return e.read().decode("utf-8", "replace")[:300]
@@ -157,6 +478,18 @@ def _error_for(code):
     return GeminiError(502, "حصلت مشكلة مؤقتة في الاتصال بالمساعد. جرّب تاني. (%d)" % code)
 
 
+def _media_error(model, code, detail):
+    dl = (detail or "").lower()
+    is_media_issue = code in (400, 415, 422) or any(
+        k in dl for k in ("mime", "image", "pdf", "document", "unsupported", "multimodal", "modality", "unable to process")
+    )
+    if not is_media_issue:
+        return None
+    if model == FALLBACK_MODEL:
+        return GeminiError(400, "الموديل الاحتياطي ماقدرش يقرأ الصورة أو ملف الـ PDF ده. جرّب تاني بعد شوية أو اسأل من غير مرفق.")
+    return GeminiError(400, "المساعد ماقدرش يقرأ الصورة أو ملف الـ PDF ده. تأكد إن الملف سليم ومدعوم.")
+
+
 def _extract_grounding(candidate):
     meta = candidate.get("groundingMetadata") or {}
     sources, seen = [], set()
@@ -172,11 +505,70 @@ def _extract_grounding(candidate):
     return sources, (html[:30000] if isinstance(html, str) else "")
 
 
-def ask_gemini(contents, use_search):
+def _unique_models(seq):
+    out = []
+    for m in seq:
+        if m and m not in out:
+            out.append(m)
+    return out
+
+
+def _run_step1_search_check(contents, has_media):
+    models = _unique_models([MODEL, FALLBACK_MODEL])
+    timeout = 60 if has_media else 30
+    last_error = None
+    for model in models:
+        body = {
+            "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+            "contents": contents,
+            "tools": _SEARCH_TOOL_DECL,
+            "generationConfig": {"temperature": 0.6, "maxOutputTokens": 8192},
+        }
+        try:
+            data = _post(model, body, timeout)
+        except urllib.error.HTTPError as e:
+            detail = _http_detail(e)
+            print("[gemini-s1] model=%s HTTP %s %s" % (model, e.code, detail), file=sys.stderr)
+            merr = _media_error(model, e.code, detail) if has_media else None
+            last_error = merr or _error_for(e.code)
+            continue
+        except Exception as e:
+            print("[gemini-s1] model=%s error: %r" % (model, e), file=sys.stderr)
+            last_error = GeminiError(504, "المساعد اتأخر في الرد. جرّب تاني.")
+            continue
+
+        candidates = data.get("candidates") or []
+        cand = candidates[0] if candidates else {}
+        parts = (cand.get("content") or {}).get("parts") or []
+        if any(isinstance(p, dict) and isinstance(p.get("functionCall"), dict) for p in parts):
+            return True, None
+        text = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str)).strip()
+        if not text:
+            print("[gemini-s1] model=%s returned no text: %s" % (model, json.dumps(data)[:300]), file=sys.stderr)
+            last_error = (
+                GeminiError(400, "الموديل الاحتياطي ماقدرش يقرأ الصورة أو ملف الـ PDF ده. جرّب ملف تاني أو سؤال نصي.")
+                if (has_media and model == FALLBACK_MODEL)
+                else GeminiError(502, "ماقدرتش أكوّن رد على السؤال ده. جرّب تعيد صياغته.")
+            )
+            continue
+        return False, {"text": text, "sources": [], "search_html": "", "searched": False}
+    raise last_error or GeminiError(502, "المساعد غير متاح حاليًا.")
+
+
+def ask_gemini(contents, use_search, has_media=False):
     if not API_KEY:
         raise GeminiError(503, "المساعد غير مفعّل بعد: مفتاح Gemini غير مضاف على السيرفر.")
-    models = [MODEL] + ([FALLBACK_MODEL] if FALLBACK_MODEL and FALLBACK_MODEL != MODEL else [])
-    attempts = [(m, use_search) for m in models]
+
+    run_search = False
+    if use_search:
+        called_search, direct_out = _run_step1_search_check(contents, has_media)
+        if not called_search:
+            return direct_out
+        run_search = True
+
+    models = _unique_models(([SEARCH_MODEL] if run_search else []) + [MODEL, FALLBACK_MODEL])
+    attempts = [(m, run_search) for m in models]
+    timeout = 60 if has_media else 30
     dropped_search = False
     last_error = None
     i = 0
@@ -191,13 +583,15 @@ def ask_gemini(contents, use_search):
         if with_search:
             body["tools"] = [{"google_search": {}}]
         try:
-            data = _post(model, body, 30)
+            data = _post(model, body, timeout)
         except urllib.error.HTTPError as e:
-            print("[gemini] model=%s search=%s HTTP %s %s" % (model, with_search, e.code, _http_detail(e)), file=sys.stderr)
-            last_error = _error_for(e.code)
+            detail = _http_detail(e)
+            print("[gemini] model=%s search=%s HTTP %s %s" % (model, with_search, e.code, detail), file=sys.stderr)
+            merr = _media_error(model, e.code, detail) if has_media else None
+            last_error = merr or _error_for(e.code)
             # If search itself is the problem (quota / unsupported), retry once without search.
             if with_search and e.code in (400, 403, 429) and not dropped_search:
-                attempts.append((models[0], False))
+                attempts.append((MODEL or models[0], False))
                 dropped_search = True
             continue
         except Exception as e:  # timeouts, DNS, ...
@@ -210,53 +604,18 @@ def ask_gemini(contents, use_search):
         text = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str)).strip()
         if not text:
             print("[gemini] model=%s returned no text: %s" % (model, json.dumps(data)[:300]), file=sys.stderr)
-            last_error = GeminiError(502, "ماقدرتش أكوّن رد على السؤال ده. جرّب تعيد صياغته.")
+            last_error = (
+                GeminiError(400, "الموديل الاحتياطي ماقدرش يقرأ الصورة أو ملف الـ PDF ده. جرّب ملف تاني أو سؤال نصي.")
+                if (has_media and model == FALLBACK_MODEL)
+                else GeminiError(502, "ماقدرتش أكوّن رد على السؤال ده. جرّب تعيد صياغته.")
+            )
             continue
         sources, search_html = _extract_grounding(cand) if with_search else ([], "")
-        return {"text": text, "sources": sources, "search_html": search_html}
+        return {"text": text, "sources": sources, "search_html": search_html, "searched": bool(with_search)}
     raise last_error or GeminiError(502, "المساعد غير متاح حاليًا.")
 
 
-def ask_image(message):
-    if not API_KEY:
-        raise GeminiError(503, "المساعد غير مفعّل بعد: مفتاح Gemini غير مضاف على السيرفر.")
-    if not IMAGE_MODEL:
-        raise GeminiError(503, "إنشاء الصور غير مفعّل على السيرفر.")
-    body = {
-        "contents": [{"role": "user", "parts": [{"text": message}]}],
-        "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
-    }
-    try:
-        data = _post(IMAGE_MODEL, body, 90)
-    except urllib.error.HTTPError as e:
-        print("[gemini-image] model=%s HTTP %s %s" % (IMAGE_MODEL, e.code, _http_detail(e)), file=sys.stderr)
-        raise GeminiError(
-            429 if e.code == 429 else 502,
-            "إنشاء الصور مش متاح دلوقتي: غالبًا مش مدعوم في الخطة المجانية أو وصل للحد. (%d)" % e.code,
-        )
-    except Exception as e:
-        print("[gemini-image] error: %r" % (e,), file=sys.stderr)
-        raise GeminiError(504, "إنشاء الصورة اتأخر. جرّب تاني.")
-    candidates = data.get("candidates") or []
-    parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
-    texts, images = [], []
-    for p in parts:
-        if not isinstance(p, dict):
-            continue
-        if isinstance(p.get("text"), str):
-            texts.append(p["text"])
-        inline = p.get("inlineData") or p.get("inline_data")
-        if isinstance(inline, dict):
-            mime = inline.get("mimeType") or inline.get("mime_type") or "image/png"
-            b64 = inline.get("data")
-            if mime in ALLOWED_IMAGE_TYPES and isinstance(b64, str) and 0 < len(b64) <= 8000000:
-                images.append({"mime": mime, "data": b64})
-    if not images:
-        raise GeminiError(502, "ماقدرتش أنشئ الصورة دي. جرّب وصف تاني.")
-    return {"text": "\n".join(texts).strip(), "images": images}
-
-
-def build_contents(message, history):
+def build_contents(message, history, attachment=None):
     contents = []
     if isinstance(history, list):
         for item in history[-MAX_HISTORY:]:
@@ -264,12 +623,49 @@ def build_contents(message, history):
                 continue
             role = item.get("role")
             text = item.get("text")
-            if role not in ("user", "model") or not isinstance(text, str) or not text.strip():
+            att_name = item.get("attachmentName") or item.get("attachment_name")
+            if role not in ("user", "model"):
                 continue
-            contents.append({"role": role, "parts": [{"text": text.strip()[:MAX_HISTORY_CHARS]}]})
+            clean_text = text.strip() if isinstance(text, str) else ""
+            if role == "user" and isinstance(att_name, str) and att_name.strip():
+                note = "[المستخدم رفع ملف: %s]" % att_name.strip()[:120]
+                if note not in clean_text:
+                    clean_text = (note + ("\n" + clean_text if clean_text else ""))
+            if not clean_text:
+                continue
+            contents.append({"role": role, "parts": [{"text": clean_text[:MAX_HISTORY_CHARS]}]})
     while contents and contents[0]["role"] != "user":  # must start with a user turn
         contents.pop(0)
-    contents.append({"role": "user", "parts": [{"text": message}]})
+
+    user_parts = []
+    if attachment:
+        history_bytes = len(json.dumps(contents, ensure_ascii=False).encode("utf-8"))
+        msg_bytes = len(message.encode("utf-8"))
+        if attachment["text"] is not None:
+            doc_text = "[محتوى الملف المرفق: %s]\n%s" % (attachment["name"], attachment["text"])
+            doc_bytes = doc_text.encode("utf-8")
+            if history_bytes + msg_bytes + len(doc_bytes) + 4096 < INLINE_LIMIT_BYTES:
+                user_parts.append({"text": doc_text})
+            else:
+                user_parts.append(_upload_gemini_file(doc_bytes, "text/plain", attachment["name"]))
+        else:
+            raw = attachment["raw"]
+            est_inline_bytes = history_bytes + msg_bytes + ((len(raw) * 4 + 2) // 3) + 4096
+            if est_inline_bytes < INLINE_LIMIT_BYTES:
+                b64 = base64.b64encode(raw).decode("ascii")
+                inline_part = {"inlineData": {"mimeType": attachment["mime"], "data": b64}}
+                # Confirm full serialized payload stays under 20MB.
+                test_size = len(json.dumps(contents + [{"role": "user", "parts": [inline_part, {"text": message}]}]).encode("utf-8"))
+                if test_size < INLINE_LIMIT_BYTES:
+                    user_parts.append(inline_part)
+                else:
+                    user_parts.append(_upload_gemini_file(raw, attachment["mime"], attachment["name"]))
+            else:
+                user_parts.append(_upload_gemini_file(raw, attachment["mime"], attachment["name"]))
+
+    final_msg = message if message else "اقرأ المرفق وساعدني فيه."
+    user_parts.append({"text": final_msg})
+    contents.append({"role": "user", "parts": user_parts})
     return contents
 
 
@@ -278,163 +674,1188 @@ PAGE = r"""<!DOCTYPE html>
 <html lang="ar" dir="rtl" data-theme="dark">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>المساعد الذكي</title>
-<meta name="description" content="مساعد ذكي للموارد البشرية وسوق الوظائف والمهارات">
-<meta name="theme-color" content="#0a1511" id="themecolor">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Solo Living</title>
+<meta name="description" content="Solo Living - مساعد ذكي للوظائف والمهارات والبرمجة والحياة اليومية">
+<meta name="theme-color" content="#151515" id="themecolor">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" type="image/png" href="/icon-192.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-title" content="المساعد الذكي">
+<meta name="apple-mobile-web-app-title" content="Solo Living">
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
-:root{--bg:#0a1511;--card:rgba(15,33,27,.94);--bot:#12261e;--line:#1f3d31;--text:#e8f5ef;--muted:#a3bdb2;--teal:#00b17f;--dark:#04503a;--me1:#007a56;--me2:#04503a;--code:#07110d;--errbg:#3a2a07;--errline:#a8741a;--errtext:#ffd9a0;--link:#5fe0b8;--chip:#10241c;--shadow:0 4px 18px rgba(0,0,0,.35);color-scheme:dark}
-:root[data-theme=light]{--bg:#e8f4ee;--card:rgba(255,255,255,.92);--bot:#ffffff;--line:#d6ebe2;--text:#0b2a1f;--muted:#4b6b5f;--code:#f1f7f4;--errbg:#fff8e6;--errline:#e0a526;--errtext:#7a4a00;--link:#00694a;--chip:#ffffff;--shadow:0 4px 18px rgba(4,80,58,.08);color-scheme:light}
-*{box-sizing:border-box;margin:0;padding:0;scrollbar-width:thin;scrollbar-color:#3f8f75 transparent}
-button,textarea{font-family:inherit}
-html,body{height:100%;overflow:hidden;background:var(--bg)}
-body{font-family:'Segoe UI',Tahoma,Arial,sans-serif;color:var(--text);font-size:14px;line-height:1.7}
-.app{height:100%;display:flex;flex-direction:column;gap:8px;padding:8px 10px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow)}
-.hdr{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 12px;padding:10px 16px;border-right:4px solid var(--teal)}
-.hdr h1{font-size:19px;line-height:1.35}
-.hdr p{font-size:12px;color:var(--muted)}
-.tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 12px;border-radius:20px;background:var(--chip);color:var(--link);font-size:12px;font-weight:bold;border:1px solid var(--line);white-space:nowrap}
-.pill i{width:8px;height:8px;border-radius:50%;background:var(--teal)}
-.hb{border:1px solid var(--line);background:var(--chip);color:var(--text);border-radius:10px;padding:0 12px;min-height:40px;font-size:13px;cursor:pointer;transition:border-color .2s}
-.hb:hover{border-color:var(--teal)}
+:root{
+  --bg:#151515;
+  --input-bg:#1F201D;
+  --border:#3F3E3A;
+  --ring:#4A4944;
+  --user-bg:#30302E;
+  --text:#ECE9E1;
+  --muted:#A9A59B;
+  --accent:#178A5C;
+  --drawer-bg:#191917;
+  --drawer-line:#282825;
+  --menu-bg:#1F201D;
+  --code-bg:#1D1D1B;
+  --hover-bg:rgba(236,233,225,.08);
+  --active-bg:rgba(236,233,225,.14);
+  --err-bg:#2E2414;
+  --err-line:#7A5A22;
+  --err-text:#F5D89A;
+  --link:#6ED4AA;
+  color-scheme:dark;
+}
+:root[data-theme=light]{
+  --bg:#F6F5F0;
+  --input-bg:#FFFFFF;
+  --border:#D6D2C9;
+  --ring:#C2BDB2;
+  --user-bg:#E6E3DA;
+  --text:#1B1B19;
+  --muted:#6A665E;
+  --accent:#178A5C;
+  --drawer-bg:#EEECE5;
+  --drawer-line:#DBD7CE;
+  --menu-bg:#FFFFFF;
+  --code-bg:#EBE8DF;
+  --hover-bg:rgba(27,27,25,.06);
+  --active-bg:rgba(27,27,25,.12);
+  --err-bg:#FFF6E5;
+  --err-line:#D49A2A;
+  --err-text:#6E4400;
+  --link:#116B47;
+  color-scheme:light;
+}
+*{box-sizing:border-box;margin:0;padding:0;scrollbar-width:thin;scrollbar-color:var(--border) transparent}
 [hidden]{display:none!important}
-.hb.inst{border-color:var(--teal);color:var(--link);font-weight:bold}
-.modal{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(0,0,0,.6)}
-.box{width:100%;max-width:440px;padding:18px 20px;background:var(--bot)}
-.box h2{font-size:17px;margin-bottom:6px}
-.box p{font-size:13px;color:var(--muted);margin-bottom:8px}
-.box ol{padding-inline-start:22px;margin:6px 0 16px}.box li{margin:6px 0}
-.chat{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}
-.msgs{flex:1;min-height:0;overflow-y:auto;padding:14px 16px;display:flex;flex-direction:column;gap:12px}
-.row{display:flex;flex-direction:column;max-width:88%;animation:fu .25s ease both}
-.row.me{align-self:flex-end;align-items:flex-end}
-.row.bot{align-self:flex-start;align-items:flex-start}
-.m{padding:9px 14px;border-radius:12px;word-wrap:break-word;overflow-wrap:anywhere;max-width:100%}
-.m.me{background:linear-gradient(135deg,var(--me1),var(--me2));color:#fff;white-space:pre-wrap}
-.m.bot{background:var(--bot);border:1px solid var(--line);border-right:4px solid var(--teal)}
-.m.err{background:var(--errbg);border:1px solid var(--errline);color:var(--errtext);display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.m.wait{color:var(--muted)}
-@keyframes fu{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
-.m p{margin:0 0 8px;white-space:pre-wrap}.m p:last-child{margin-bottom:0}
-.m ul,.m ol{margin:4px 0 8px;padding-inline-start:22px}.m li{margin:2px 0}
-.h1,.h2,.h3{font-weight:bold;margin:8px 0 4px}.h1{font-size:17px}.h2{font-size:15.5px}.h3{font-size:14.5px}
-.m a{color:var(--link)}
-.ic{direction:ltr;unicode-bidi:isolate;background:var(--code);border:1px solid var(--line);border-radius:5px;padding:0 5px;font:12.5px Consolas,Menlo,monospace}
-.code{margin:8px 0;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--code)}
-.code-h{direction:ltr;display:flex;justify-content:space-between;align-items:center;padding:4px 10px;font-size:12px;color:var(--muted);border-bottom:1px solid var(--line)}
-.code pre{direction:ltr;text-align:left;overflow-x:auto;padding:10px 12px;font:13px/1.55 Consolas,Menlo,monospace;white-space:pre;color:var(--text)}
-.m img{max-width:100%;border-radius:10px;margin-top:8px;display:block}
-.src{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;align-items:center}
+button,textarea,input{font-family:inherit}
+html,body{height:100%;height:100dvh;overflow:hidden;background:var(--bg);color:var(--text)}
+body{
+  font-family:'IBM Plex Sans Arabic','Segoe UI',Tahoma,Arial,sans-serif;
+  font-size:16px;
+  line-height:1.85;
+  -webkit-font-smoothing:antialiased;
+}
+button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
+  outline:2px solid var(--text);
+  outline-offset:2px;
+}
+
+.shell{
+  display:flex;
+  width:100%;
+  height:100%;
+  height:100dvh;
+  padding-top:env(safe-area-inset-top);
+  padding-bottom:env(safe-area-inset-bottom);
+  background:var(--bg);
+}
+
+/* ---------- Side drawer / persistent panel ---------- */
+.backdrop{
+  position:fixed;
+  inset:0;
+  z-index:40;
+  background:rgba(0,0,0,.55);
+}
+.drawer{
+  position:fixed;
+  top:0;
+  bottom:0;
+  inset-inline-start:0;
+  z-index:50;
+  width:min(300px,84vw);
+  background:var(--drawer-bg);
+  border-inline-end:1px solid var(--drawer-line);
+  display:flex;
+  flex-direction:column;
+  padding-top:env(safe-area-inset-top);
+  padding-bottom:env(safe-area-inset-bottom);
+  transform:translateX(105%);
+  transition:transform .22s ease;
+}
+.drawer.open{transform:translateX(0)}
+.drawer-top{
+  height:56px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  padding:0 12px 0 16px;
+  flex-shrink:0;
+}
+.drawer-title{font-size:15px;font-weight:600;color:var(--text);padding-inline-start:4px}
+.drawer-list{
+  flex:1;
+  min-height:0;
+  overflow-y:auto;
+  padding:6px 10px 12px;
+  display:flex;
+  flex-direction:column;
+  gap:4px;
+}
+.drawer-empty{
+  padding:20px 12px;
+  font-size:14px;
+  color:var(--muted);
+  text-align:center;
+}
+.conv-item{
+  border-radius:12px;
+  display:flex;
+  flex-direction:column;
+  background:transparent;
+  transition:background .15s;
+}
+.conv-item.active{background:var(--hover-bg)}
+.conv-row{
+  display:flex;
+  align-items:center;
+  gap:2px;
+}
+.conv-open{
+  flex:1;
+  min-width:0;
+  min-height:44px;
+  border:0;
+  background:transparent;
+  color:var(--text);
+  text-align:start;
+  padding:10px 12px;
+  font-size:14.5px;
+  line-height:1.4;
+  cursor:pointer;
+  border-radius:12px;
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+}
+.conv-open:hover{background:var(--hover-bg)}
+.conv-del{
+  flex-shrink:0;
+  width:44px;
+  height:44px;
+  border:0;
+  background:transparent;
+  color:var(--muted);
+  cursor:pointer;
+  border-radius:10px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+}
+.conv-del:hover{color:var(--text);background:var(--hover-bg)}
+.conv-confirm{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+  padding:4px 12px 8px;
+  font-size:13px;
+  color:var(--muted);
+}
+.conv-confirm-btns{display:flex;gap:6px}
+.mini-btn{
+  min-height:44px;
+  min-width:44px;
+  padding:0 12px;
+  border-radius:10px;
+  border:1px solid var(--border);
+  background:transparent;
+  color:var(--text);
+  font-size:13px;
+  cursor:pointer;
+}
+.mini-btn.danger{
+  background:var(--err-bg);
+  border-color:var(--err-line);
+  color:var(--err-text);
+}
+.drawer-foot{
+  border-top:1px solid var(--drawer-line);
+  padding:10px;
+  display:flex;
+  flex-direction:column;
+  gap:6px;
+  flex-shrink:0;
+}
+.drawer-action{
+  width:100%;
+  min-height:44px;
+  border:1px solid var(--border);
+  background:var(--input-bg);
+  color:var(--text);
+  border-radius:12px;
+  padding:0 14px;
+  font-size:14px;
+  display:flex;
+  align-items:center;
+  gap:10px;
+  cursor:pointer;
+  text-align:start;
+}
+.drawer-action:hover{background:var(--hover-bg)}
+
+/* ---------- Main column ---------- */
+.main{
+  flex:1;
+  min-width:0;
+  height:100%;
+  display:flex;
+  flex-direction:column;
+  background:var(--bg);
+}
+.hdr{
+  height:56px;
+  flex-shrink:0;
+  display:grid;
+  grid-template-columns:44px 1fr 44px;
+  align-items:center;
+  padding:0 8px;
+}
+#menu-btn{grid-column:1;justify-self:start}
+.hdr-title{
+  grid-column:2;
+  justify-self:center;
+  text-align:center;
+  font-size:17px;
+  font-weight:600;
+  color:var(--text);
+  letter-spacing:.01em;
+}
+#newchat{grid-column:3;justify-self:end}
+.icon-btn{
+  width:44px;
+  height:44px;
+  min-width:44px;
+  min-height:44px;
+  border:0;
+  background:transparent;
+  color:var(--text);
+  border-radius:50%;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  cursor:pointer;
+  transition:background .15s;
+}
+.icon-btn:hover{background:var(--hover-bg)}
+
+/* ---------- Chat scroll area & empty state ---------- */
+.chat-area{
+  flex:1;
+  min-height:0;
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  overflow:hidden;
+}
+.msgs{
+  width:100%;
+  flex:1;
+  min-height:0;
+  overflow-y:auto;
+  padding:12px 20px 18px;
+  display:flex;
+  flex-direction:column;
+  gap:24px;
+}
+.empty-state{
+  margin:auto 0;
+  width:100%;
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  gap:20px;
+  padding:16px 0;
+}
+.empty-greet{
+  font-size:18px;
+  font-weight:500;
+  color:var(--text);
+  text-align:center;
+  line-height:1.6;
+}
+.chips{
+  width:100%;
+  max-width:460px;
+  display:flex;
+  flex-direction:column;
+  gap:10px;
+}
+.chip{
+  width:100%;
+  min-height:44px;
+  background:var(--input-bg);
+  border:1px solid var(--border);
+  border-radius:16px;
+  padding:14px 16px;
+  font-size:15px;
+  line-height:1.5;
+  color:var(--text);
+  text-align:start;
+  cursor:pointer;
+  transition:border-color .15s,background .15s;
+}
+.chip:hover{border-color:var(--ring);background:var(--hover-bg)}
+
+/* ---------- Message items ---------- */
+.msg-user-wrap{
+  display:flex;
+  flex-direction:column;
+  align-items:flex-start;
+  align-self:flex-start;
+  max-width:82%;
+  animation:fu .2s ease both;
+}
+.msg-user{
+  background:var(--user-bg);
+  color:var(--text);
+  border-radius:20px;
+  padding:12px 16px;
+  font-size:16px;
+  line-height:1.6;
+  white-space:pre-wrap;
+  word-wrap:break-word;
+  overflow-wrap:anywhere;
+}
+.msg-att-tag{
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  font-size:13px;
+  color:var(--muted);
+  margin-bottom:6px;
+  padding:3px 9px;
+  border-radius:10px;
+  background:var(--hover-bg);
+  max-width:100%;
+}
+.msg-att-tag span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+.msg-bot-wrap{
+  width:100%;
+  display:flex;
+  flex-direction:column;
+  align-items:stretch;
+  animation:fu .2s ease both;
+}
+.searched-note{
+  font-size:12.5px;
+  color:var(--muted);
+  margin-bottom:6px;
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+}
+.msg-bot{
+  width:100%;
+  color:var(--text);
+  font-size:16px;
+  line-height:1.85;
+  word-wrap:break-word;
+  overflow-wrap:anywhere;
+}
+.msg-bot p{margin:0 0 12px;white-space:pre-wrap}
+.msg-bot p:last-child{margin-bottom:0}
+.msg-bot ul,.msg-bot ol{margin:6px 0 12px;padding-inline-start:22px}
+.msg-bot li{margin:4px 0}
+.h1,.h2,.h3{font-weight:600;margin:12px 0 6px;line-height:1.5}
+.h1{font-size:19px}.h2{font-size:17.5px}.h3{font-size:16.5px}
+.msg-bot a{color:var(--link);text-underline-offset:3px}
+.ic{
+  direction:ltr;
+  unicode-bidi:isolate;
+  background:var(--code-bg);
+  border:1px solid var(--border);
+  border-radius:6px;
+  padding:1px 6px;
+  font:13.5px Consolas,Menlo,monospace;
+}
+.code{
+  margin:10px 0;
+  border:1px solid var(--border);
+  border-radius:12px;
+  overflow:hidden;
+  background:var(--code-bg);
+}
+.code-h{
+  direction:ltr;
+  display:flex;
+  justify-content:space-between;
+  align-items:center;
+  padding:4px 10px 4px 12px;
+  font-size:12.5px;
+  color:var(--muted);
+  border-bottom:1px solid var(--border);
+}
+.code-copy{
+  min-width:44px;
+  min-height:44px;
+  border:0;
+  background:transparent;
+  color:var(--muted);
+  font-size:12.5px;
+  cursor:pointer;
+  padding:0 8px;
+  border-radius:8px;
+}
+.code-copy:hover{color:var(--text);background:var(--hover-bg)}
+.code pre{
+  direction:ltr;
+  text-align:left;
+  overflow-x:auto;
+  padding:12px;
+  font:13.5px/1.6 Consolas,Menlo,monospace;
+  white-space:pre;
+  color:var(--text);
+}
+
+.src{
+  display:flex;
+  flex-wrap:wrap;
+  gap:6px;
+  margin-top:10px;
+  align-items:center;
+}
 .src-l{font-size:12px;color:var(--muted)}
-.src a{font-size:12px;padding:2px 10px;border:1px solid var(--line);border-radius:14px;max-width:230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-decoration:none;background:var(--chip)}
-.sugg{width:100%;height:56px;border:0;margin-top:8px;border-radius:10px;background:transparent}
-.acts{display:flex;gap:6px;margin-top:4px;flex-wrap:wrap}
-.act{background:transparent;border:1px solid var(--line);color:var(--muted);border-radius:8px;padding:2px 10px;font-size:12px;cursor:pointer;min-height:30px;transition:all .2s}
-.act:hover{border-color:var(--teal);color:var(--text)}
-.chips{display:flex;flex-wrap:wrap;gap:8px;padding:0 16px 10px}
-.chip{border:1px solid var(--line);background:var(--chip);color:var(--link);border-radius:20px;padding:7px 14px;font-size:12.5px;font-weight:bold;cursor:pointer;min-height:38px;transition:all .2s}
-.chip:hover{border-color:var(--teal)}
-.editbar{display:none;align-items:center;justify-content:space-between;gap:10px;padding:6px 16px;font-size:12.5px;color:var(--errtext);background:var(--errbg);border-top:1px solid var(--errline)}
-.editbar.on{display:flex}
-.bar{display:flex;flex-wrap:wrap;gap:8px;padding:10px 12px;border-top:1px solid var(--line);align-items:flex-end}
-.tgs{display:flex;gap:6px;width:100%}
-.tg{border:1px solid var(--line);background:var(--chip);color:var(--muted);border-radius:18px;padding:0 14px;min-height:36px;font-size:12.5px;cursor:pointer;transition:all .2s}
-.tg[aria-pressed=true]{background:var(--me1);border-color:var(--teal);color:#fff}
-textarea{flex:1;min-width:0;resize:none;border:1px solid var(--line);border-radius:12px;padding:10px 14px;font-size:14px;background:var(--bot);color:var(--text);max-height:140px;min-height:44px}
-button.send{border:0;border-radius:12px;padding:0 22px;min-height:44px;background:linear-gradient(135deg,var(--me1),var(--me2));color:#fff;font-weight:bold;font-size:14px;cursor:pointer;transition:opacity .2s}
-button.send:disabled,textarea:disabled{opacity:.55;cursor:not-allowed}
-textarea:focus-visible,button:focus-visible,a:focus-visible{outline:3px solid var(--teal);outline-offset:2px}
-.foot{font-size:11.5px;color:var(--muted);text-align:center;padding:0 8px 2px}
-.dots span{display:inline-block;width:7px;height:7px;margin:0 2px;border-radius:50%;background:var(--teal);animation:bl 1.2s infinite ease-in-out}
-.dots span:nth-child(2){animation-delay:.2s}.dots span:nth-child(3){animation-delay:.4s}
+.src a{
+  font-size:12px;
+  color:var(--muted);
+  padding:0 12px;
+  border:1px solid var(--border);
+  border-radius:14px;
+  max-width:220px;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+  text-decoration:none;
+  min-height:44px;
+  display:inline-flex;
+  align-items:center;
+}
+.src a:hover{color:var(--text);border-color:var(--ring)}
+.sugg{
+  width:100%;
+  height:48px;
+  border:0;
+  margin-top:8px;
+  border-radius:10px;
+  background:transparent;
+  opacity:.85;
+}
+
+.bot-acts{
+  display:flex;
+  align-items:center;
+  justify-content:flex-start;
+  gap:2px;
+  margin-top:6px;
+  margin-inline-start:-10px;
+}
+.act-icon{
+  width:44px;
+  height:44px;
+  min-width:44px;
+  min-height:44px;
+  border:0;
+  border-radius:50%;
+  background:transparent;
+  color:var(--muted);
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  cursor:pointer;
+  transition:color .15s,background .15s;
+}
+.act-icon:hover{color:var(--text);background:var(--hover-bg)}
+.act-icon[aria-pressed=true]{color:var(--text);background:var(--active-bg)}
+.act-icon svg{width:20px;height:20px;display:block}
+
+.msg-err{
+  background:var(--err-bg);
+  border:1px solid var(--err-line);
+  color:var(--err-text);
+  border-radius:14px;
+  padding:10px 14px;
+  font-size:14.5px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:10px;
+  flex-wrap:wrap;
+}
+.err-retry{
+  min-height:44px;
+  padding:0 14px;
+  border-radius:10px;
+  border:1px solid var(--err-line);
+  background:transparent;
+  color:var(--err-text);
+  font-size:13.5px;
+  cursor:pointer;
+}
+.err-retry:hover{background:var(--hover-bg)}
+
+.wait-line{
+  color:var(--muted);
+  font-size:14.5px;
+  display:flex;
+  align-items:center;
+  gap:8px;
+}
+.dots span{
+  display:inline-block;
+  width:7px;
+  height:7px;
+  margin:0 2px;
+  border-radius:50%;
+  background:var(--muted);
+  animation:bl 1.2s infinite ease-in-out;
+}
+.dots span:nth-child(2){animation-delay:.2s}
+.dots span:nth-child(3){animation-delay:.4s}
 @keyframes bl{0%,80%,100%{opacity:.25}40%{opacity:1}}
-@media(max-width:820px){.hdr h1{font-size:16px}.hdr p,.pill{display:none}.row{max-width:96%}.act{min-height:36px}}
-@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+@keyframes fu{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+
+/* ---------- Input box & attachment menu ---------- */
+.composer-wrap{
+  width:100%;
+  padding:4px 16px 10px;
+  position:relative;
+  flex-shrink:0;
+}
+.attach-err{
+  margin-bottom:8px;
+  padding:8px 14px;
+  border-radius:12px;
+  background:var(--err-bg);
+  border:1px solid var(--err-line);
+  color:var(--err-text);
+  font-size:13.5px;
+}
+.attach-chip-row{
+  display:flex;
+  align-items:center;
+  margin-bottom:8px;
+}
+.attach-chip{
+  display:inline-flex;
+  align-items:center;
+  gap:8px;
+  max-width:100%;
+  background:var(--input-bg);
+  border:1px solid var(--border);
+  border-radius:16px;
+  padding:4px 10px 4px 4px;
+  font-size:13.5px;
+  color:var(--text);
+}
+.attach-thumb{
+  width:32px;
+  height:32px;
+  border-radius:10px;
+  object-fit:cover;
+  flex-shrink:0;
+}
+.attach-name{
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+  max-width:220px;
+}
+.attach-rm{
+  width:44px;
+  height:44px;
+  min-width:44px;
+  min-height:44px;
+  border:0;
+  border-radius:50%;
+  background:transparent;
+  color:var(--muted);
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  cursor:pointer;
+}
+.attach-rm:hover{color:var(--text);background:var(--hover-bg)}
+
+.plus-menu{
+  position:absolute;
+  bottom:calc(100% + 4px);
+  inset-inline-end:16px;
+  z-index:30;
+  width:230px;
+  background:var(--menu-bg);
+  border:1px solid var(--border);
+  border-radius:18px;
+  padding:6px;
+  box-shadow:0 10px 28px rgba(0,0,0,.38);
+  display:flex;
+  flex-direction:column;
+  gap:2px;
+}
+.plus-opt{
+  width:100%;
+  min-height:44px;
+  border:0;
+  border-radius:12px;
+  background:transparent;
+  color:var(--text);
+  padding:8px 12px;
+  font-size:15px;
+  display:flex;
+  align-items:center;
+  gap:10px;
+  cursor:pointer;
+  text-align:start;
+}
+.plus-opt:hover{background:var(--hover-bg)}
+.plus-note{
+  padding:6px 12px 4px;
+  font-size:12px;
+  color:var(--muted);
+  border-top:1px solid var(--border);
+  margin-top:4px;
+}
+
+.composer{
+  background:var(--input-bg);
+  border:1px solid var(--border);
+  border-radius:26px;
+  padding:12px 14px 10px;
+  display:flex;
+  flex-direction:column;
+  gap:8px;
+}
+.composer textarea{
+  width:100%;
+  border:0;
+  background:transparent;
+  color:var(--text);
+  font-size:16px;
+  line-height:1.55;
+  resize:none;
+  min-height:28px;
+  max-height:150px;
+  padding:2px 4px;
+  outline:none;
+}
+.composer textarea::placeholder{color:var(--muted)}
+.composer textarea:focus-visible{outline:none}
+.composer:focus-within{border-color:var(--ring)}
+.composer-bar{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+}
+.send-btn{
+  width:44px;
+  height:44px;
+  min-width:44px;
+  min-height:44px;
+  border:0;
+  border-radius:50%;
+  background:var(--accent);
+  color:#FFFFFF;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  cursor:pointer;
+  transition:opacity .15s;
+}
+.send-btn:disabled,.plus-btn:disabled,textarea:disabled{opacity:.5;cursor:not-allowed}
+.plus-btn{
+  width:44px;
+  height:44px;
+  min-width:44px;
+  min-height:44px;
+  border-radius:50%;
+  background:transparent;
+  border:1px solid var(--ring);
+  color:#FFFFFF;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  cursor:pointer;
+  transition:background .15s;
+}
+:root[data-theme=light] .plus-btn{color:var(--text)}
+.plus-btn:hover{background:var(--hover-bg)}
+
+.disclaimer{
+  font-size:12px;
+  color:var(--muted);
+  text-align:center;
+  margin-top:8px;
+  line-height:1.4;
+}
+
+/* ---------- Install instructions modal ---------- */
+.modal{
+  position:fixed;
+  inset:0;
+  z-index:60;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  padding:16px;
+  background:rgba(0,0,0,.6);
+}
+.modal-box{
+  width:100%;
+  max-width:420px;
+  background:var(--menu-bg);
+  border:1px solid var(--border);
+  border-radius:20px;
+  padding:20px;
+  color:var(--text);
+}
+.modal-box h2{font-size:17px;font-weight:600;margin-bottom:6px}
+.modal-box p{font-size:14px;color:var(--muted);margin-bottom:8px}
+.modal-box ol{padding-inline-start:22px;margin:8px 0 16px;font-size:14.5px}
+.modal-box li{margin:6px 0}
+
+/* ---------- Responsive breakpoints ---------- */
+@media(min-width:769px){
+  .msgs,.composer-wrap{
+    max-width:760px;
+    margin-inline:auto;
+  }
+}
+@media(min-width:1024px){
+  .backdrop{display:none!important}
+  .drawer{
+    position:static;
+    transform:none;
+    width:280px;
+    flex-shrink:0;
+    padding-top:0;
+    padding-bottom:0;
+  }
+  #drawer-close,#menu-btn{display:none}
+}
+@media(prefers-reduced-motion:reduce){
+  *{animation:none!important;transition:none!important}
+}
 </style>
 </head>
 <body>
-<div class="app">
-  <div class="card hdr">
-    <div>
-      <h1>المساعد الذكي</h1>
-      <p>اسأل في أي موضوع: شرح، برمجة، وظائف ومهارات، أو أي حاجة تانية</p>
+<div class="shell">
+  <aside class="drawer" id="drawer" aria-label="سجل المحادثات والإعدادات">
+    <div class="drawer-top">
+      <span class="drawer-title">المحادثات</span>
+      <button class="icon-btn" id="drawer-close" type="button" aria-label="إغلاق القائمة">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
     </div>
-    <div class="tools">
-      <button class="hb inst" id="install" type="button" hidden>📲 تثبيت التطبيق</button>
-      <button class="hb" id="newchat" type="button">محادثة جديدة</button>
-      <button class="hb" id="theme" type="button">الوضع الفاتح</button>
-      <span class="pill"><i></i>AI Assistant</span>
+    <div class="drawer-list" id="conv-list"></div>
+    <div class="drawer-foot">
+      <button class="drawer-action" id="theme" type="button" aria-label="تبديل المظهر"></button>
+      <button class="drawer-action" id="install" type="button" aria-label="تثبيت التطبيق" hidden>
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0l-4-4m4 4l4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+        <span>تثبيت التطبيق</span>
+      </button>
     </div>
-  </div>
-  <div class="card chat">
-    <div class="msgs" id="msgs" role="log" aria-live="polite"></div>
-    <div class="chips" id="chips"></div>
-    <div class="editbar" id="editbar"><span>بتعدّل رسالتك. الردود اللي بعدها هتتمسح لما تبعت.</span><button class="act" id="editcancel" type="button">إلغاء</button></div>
-    <form class="bar" id="form">
-      <div class="tgs">
-        <button class="tg" id="tgsearch" type="button" aria-pressed="true" title="البحث في الإنترنت للمعلومات الحديثة">🌐 بحث</button>
-        <button class="tg" id="tgimage" type="button" aria-pressed="false" title="إنشاء صورة من وصفك">🖼️ صورة</button>
+  </aside>
+  <div class="backdrop" id="backdrop" hidden></div>
+
+  <div class="main">
+    <header class="hdr">
+      <button class="icon-btn" id="menu-btn" type="button" aria-label="فتح القائمة" aria-controls="drawer" aria-expanded="false">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+      <div class="hdr-title">Solo Living</div>
+      <button class="icon-btn" id="newchat" type="button" aria-label="محادثة جديدة">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6"/><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+      </button>
+    </header>
+
+    <main class="chat-area">
+      <div class="msgs" id="msgs" role="log" aria-live="polite">
+        <div class="empty-state" id="empty-state">
+          <p class="empty-greet">أهلًا، أنا Solo Living. اسألني في أي موضوع.</p>
+          <div class="chips" id="chips"></div>
+        </div>
       </div>
-      <textarea id="inp" rows="1" maxlength="4000" placeholder="اكتب سؤالك هنا..." aria-label="رسالتك"></textarea>
-      <button class="send" id="btn" type="submit">إرسال</button>
-    </form>
+
+      <div class="composer-wrap">
+        <div class="attach-err" id="attach-err" role="alert" hidden></div>
+        <div class="attach-chip-row" id="attach-row" hidden>
+          <div class="attach-chip">
+            <img class="attach-thumb" id="attach-thumb" alt="" hidden>
+            <span class="attach-name" id="attach-name"></span>
+            <button class="attach-rm" id="attach-rm" type="button" aria-label="إزالة المرفق">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="plus-menu" id="plus-menu" role="menu" hidden>
+          <button class="plus-opt" id="opt-image" type="button" role="menuitem" aria-label="رفع صورة">
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+            <span>رفع صورة</span>
+          </button>
+          <button class="plus-opt" id="opt-file" type="button" role="menuitem" aria-label="رفع ملف">
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
+            <span>رفع ملف</span>
+          </button>
+          <div class="plus-note">لا ترفع بيانات حساسة</div>
+        </div>
+
+        <input type="file" id="pick-img" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+        <input type="file" id="pick-file" accept=".pdf,.txt,.docx,.xlsx,.doc,.xls,application/pdf,text/plain,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden>
+
+        <form class="composer" id="form">
+          <textarea id="inp" rows="1" maxlength="4000" placeholder="اكتب سؤالك هنا..." aria-label="اكتب سؤالك هنا"></textarea>
+          <div class="composer-bar">
+            <button class="send-btn" id="btn" type="submit" aria-label="إرسال">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+            </button>
+            <button class="plus-btn" id="plus-btn" type="button" aria-label="إضافة مرفق" aria-expanded="false" aria-haspopup="menu">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            </button>
+          </div>
+        </form>
+        <p class="disclaimer">الإجابات قد تحتوي على أخطاء، راجع المعلومات المهمة.</p>
+      </div>
+    </main>
   </div>
-  <div class="foot">مساعد مدعوم بالذكاء الاصطناعي. الإجابات قد تحتوي على أخطاء وليست قرارًا نهائيًا. لا تكتب أسرارًا أو بيانات موظفين حقيقيين.</div>
 </div>
+
 <div class="modal" id="instmodal" hidden>
-  <div class="card box" role="dialog" aria-modal="true" aria-labelledby="insttitle">
-    <h2 id="insttitle">تثبيت المساعد كتطبيق</h2>
+  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="insttitle">
+    <h2 id="insttitle">تثبيت Solo Living كتطبيق</h2>
     <p id="instwhere"></p>
     <ol id="instbody"></ol>
-    <button class="hb" id="instclose" type="button">تمام</button>
+    <button class="mini-btn" id="instclose" type="button">تمام</button>
   </div>
 </div>
+
 <script>
 (function(){
 var $=function(id){return document.getElementById(id)};
-var msgsEl=$('msgs'),inp=$('inp'),sendBtn=$('btn'),form=$('form'),chipsEl=$('chips'),editBar=$('editbar'),
-    themeBtn=$('theme'),searchBtn=$('tgsearch'),imageBtn=$('tgimage');
-var items=[],busy=false,editIndex=null,searchOn=true,imageOn=false;
-var QUESTIONS=['اشرحلي الذكاء الاصطناعي ببساطة','إيه أهم مهارات Data Engineer؟','اكتبلي كود Python يقرأ ملف CSV ويعرض أول 5 صفوف','إيه أخبار سوق الوظائف في الفترة دي؟'];
+var msgsEl=$('msgs'),inp=$('inp'),sendBtn=$('btn'),form=$('form'),
+    emptyState=$('empty-state'),chipsEl=$('chips'),themeBtn=$('theme'),
+    drawer=$('drawer'),backdrop=$('backdrop'),menuBtn=$('menu-btn'),
+    drawerClose=$('drawer-close'),convList=$('conv-list'),
+    plusBtn=$('plus-btn'),plusMenu=$('plus-menu'),optImage=$('opt-image'),
+    optFile=$('opt-file'),pickImg=$('pick-img'),pickFile=$('pick-file'),
+    attachRow=$('attach-row'),attachThumb=$('attach-thumb'),attachNameEl=$('attach-name'),
+    attachRm=$('attach-rm'),attachErr=$('attach-err');
 
-function el(tag,cls,text){var e=document.createElement(tag);if(cls){e.className=cls}if(text!=null){e.textContent=text}return e}
+var QUESTIONS=[
+  'اشرحلي الذكاء الاصطناعي ببساطة',
+  'إيه أهم مهارات مهندس البيانات؟',
+  'إيه أخبار سوق الوظائف في الفترة دي؟'
+];
+var ALLOWED_IMG=/^image\/(png|jpeg|webp|gif)$/;
+var MAX_UPLOAD_BYTES=38*1024*1024;
+var MAX_HIST=10;
+
+var items=[],busy=false,pendingAtt=null,thumbUrl=null;
+var conversations=[],activeId=null,pendingDelId=null;
+
+function el(tag,cls,text){
+  var e=document.createElement(tag);
+  if(cls){e.className=cls}
+  if(text!=null){e.textContent=text}
+  return e;
+}
+function svgIcon(paths,size){
+  var ns='http://www.w3.org/2000/svg';
+  var s=document.createElementNS(ns,'svg');
+  s.setAttribute('viewBox','0 0 24 24');
+  s.setAttribute('width',String(size||20));
+  s.setAttribute('height',String(size||20));
+  s.setAttribute('fill','none');
+  s.setAttribute('stroke','currentColor');
+  s.setAttribute('stroke-width','1.9');
+  s.setAttribute('stroke-linecap','round');
+  s.setAttribute('stroke-linejoin','round');
+  paths.forEach(function(d){
+    var p=document.createElementNS(ns,'path');
+    p.setAttribute('d',d);
+    s.appendChild(p);
+  });
+  return s;
+}
 function scrollDown(){msgsEl.scrollTop=msgsEl.scrollHeight}
-function autosize(){inp.style.height='auto';inp.style.height=Math.min(inp.scrollHeight,140)+'px'}
+function autosize(){inp.style.height='auto';inp.style.height=Math.min(inp.scrollHeight,150)+'px'}
+function removeEl(n){if(n&&n.parentNode){n.parentNode.removeChild(n)}}
 
-/* ---------- theme (dark by default) ---------- */
+/* ---------- Theme ---------- */
 function savedTheme(){try{return localStorage.getItem('theme')}catch(e){return null}}
 function setTheme(t){
   document.documentElement.setAttribute('data-theme',t);
-  themeBtn.textContent=(t==='dark')?'☀️ الوضع الفاتح':'🌙 الوضع الليلي';
-  var tc=$('themecolor');if(tc){tc.setAttribute('content',t==='dark'?'#0a1511':'#e8f4ee')}
+  themeBtn.textContent='';
+  themeBtn.appendChild(svgIcon(t==='dark'
+    ?['M12 3v2m0 14v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M3 12h2m14 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41','M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z']
+    :['M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z'],20));
+  themeBtn.appendChild(el('span',null,t==='dark'?'الوضع الفاتح':'الوضع الليلي'));
+  var tc=$('themecolor');if(tc){tc.setAttribute('content',t==='dark'?'#151515':'#F6F5F0')}
   try{localStorage.setItem('theme',t)}catch(e){}
 }
 setTheme(savedTheme()==='light'?'light':'dark');
-themeBtn.addEventListener('click',function(){setTheme(document.documentElement.getAttribute('data-theme')==='dark'?'light':'dark')});
+themeBtn.addEventListener('click',function(){
+  setTheme(document.documentElement.getAttribute('data-theme')==='dark'?'light':'dark');
+});
 
-/* ---------- copy ---------- */
-function copyText(text,btn){
-  if(!btn.dataset.l){btn.dataset.l=btn.textContent}
-  var ok=function(){btn.textContent='تم النسخ ✓';setTimeout(function(){btn.textContent=btn.dataset.l},1500)};
-  var fallback=function(){
-    var t=document.createElement('textarea');t.value=text;t.setAttribute('readonly','');t.style.position='fixed';t.style.opacity='0';
-    document.body.appendChild(t);t.select();
-    try{document.execCommand('copy');ok()}catch(e){btn.textContent='تعذّر النسخ'}
-    document.body.removeChild(t);
-  };
-  if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(text).then(ok,fallback)}else{fallback()}
+/* ---------- IndexedDB with in-memory fallback ---------- */
+var dbPromise=null,memMode=false;
+function openDB(){
+  if(memMode){return Promise.resolve(null)}
+  if(dbPromise){return dbPromise}
+  dbPromise=new Promise(function(resolve){
+    try{
+      if(!window.indexedDB){memMode=true;resolve(null);return}
+      var req=window.indexedDB.open('SoloLivingDB',1);
+      req.onupgradeneeded=function(e){
+        try{
+          var db=e.target.result;
+          if(!db.objectStoreNames.contains('conversations')){
+            db.createObjectStore('conversations',{keyPath:'id'});
+          }
+        }catch(err){memMode=true}
+      };
+      req.onsuccess=function(e){resolve(e.target.result)};
+      req.onerror=function(){memMode=true;resolve(null)};
+    }catch(err){memMode=true;resolve(null)}
+  });
+  return dbPromise;
+}
+function dbLoadAll(){
+  return openDB().then(function(db){
+    if(!db){return conversations.slice()}
+    return new Promise(function(resolve){
+      try{
+        var tx=db.transaction('conversations','readonly');
+        var st=tx.objectStore('conversations');
+        var req=st.getAll();
+        req.onsuccess=function(){
+          var res=Array.isArray(req.result)?req.result:[];
+          res.sort(function(a,b){return (b.updatedAt||0)-(a.updatedAt||0)});
+          resolve(res);
+        };
+        req.onerror=function(){resolve(conversations.slice())};
+      }catch(e){memMode=true;resolve(conversations.slice())}
+    });
+  });
+}
+function dbPut(conv){
+  return openDB().then(function(db){
+    if(!db){return}
+    return new Promise(function(resolve){
+      try{
+        var tx=db.transaction('conversations','readwrite');
+        tx.objectStore('conversations').put(conv);
+        tx.oncomplete=function(){resolve()};
+        tx.onerror=function(){resolve()};
+      }catch(e){memMode=true;resolve()}
+    });
+  });
+}
+function dbDelete(id){
+  return openDB().then(function(db){
+    if(!db){return}
+    return new Promise(function(resolve){
+      try{
+        var tx=db.transaction('conversations','readwrite');
+        tx.objectStore('conversations').delete(id);
+        tx.oncomplete=function(){resolve()};
+        tx.onerror=function(){resolve()};
+      }catch(e){memMode=true;resolve()}
+    });
+  });
 }
 
-/* ---------- small safe markdown renderer (DOM nodes only, no innerHTML) ---------- */
+function serializeItems(){
+  return items.map(function(it){
+    return {
+      role:it.role,
+      text:it.text||'',
+      attachmentName:it.attachmentName||null,
+      attachmentType:it.attachmentType||null,
+      searched:Boolean(it.searched),
+      sources:Array.isArray(it.sources)?it.sources:[],
+      searchHtml:it.searchHtml||'',
+      feedback:it.feedback||null
+    };
+  });
+}
+function saveActiveConversation(){
+  if(!items.length){return}
+  var first=items[0];
+  var rawTitle=(first.text||'').trim()||(first.attachmentName?'مرفق: '+first.attachmentName:'محادثة جديدة');
+  var title=rawTitle.slice(0,120);
+  var now=Date.now();
+  var conv=null;
+  if(activeId){
+    for(var k=0;k<conversations.length;k++){
+      if(conversations[k].id===activeId){conv=conversations[k];break}
+    }
+  }
+  if(!conv){
+    activeId='c_'+now+'_'+Math.random().toString(36).slice(2,7);
+    conv={id:activeId,title:title,createdAt:now,updatedAt:now,messages:[]};
+    conversations.unshift(conv);
+  }else{
+    conv.title=title;
+    conv.updatedAt=now;
+  }
+  conv.messages=serializeItems();
+  conversations.sort(function(a,b){return (b.updatedAt||0)-(a.updatedAt||0)});
+  renderDrawer();
+  dbPut(conv);
+}
+
+/* ---------- Drawer ---------- */
+function isDesktop(){return window.matchMedia&&window.matchMedia('(min-width: 1024px)').matches}
+function openDrawer(){
+  if(isDesktop()){return}
+  drawer.classList.add('open');
+  backdrop.hidden=false;
+  menuBtn.setAttribute('aria-expanded','true');
+  drawerClose.focus();
+}
+function closeDrawer(){
+  drawer.classList.remove('open');
+  backdrop.hidden=true;
+  menuBtn.setAttribute('aria-expanded','false');
+  pendingDelId=null;
+  renderDrawer();
+}
+menuBtn.addEventListener('click',openDrawer);
+drawerClose.addEventListener('click',closeDrawer);
+backdrop.addEventListener('click',closeDrawer);
+
+function renderDrawer(){
+  convList.textContent='';
+  if(!conversations.length){
+    convList.appendChild(el('div','drawer-empty','لا توجد محادثات سابقة بعد'));
+    return;
+  }
+  conversations.forEach(function(c){
+    var item=el('div','conv-item'+(c.id===activeId?' active':''));
+    var row=el('div','conv-row');
+    var openBtn=el('button','conv-open',c.title||'محادثة');
+    openBtn.type='button';
+    openBtn.addEventListener('click',function(){loadConversation(c.id)});
+    var delBtn=el('button','conv-del');
+    delBtn.type='button';
+    delBtn.setAttribute('aria-label','حذف المحادثة');
+    delBtn.appendChild(svgIcon(['M3 6h18','M8 6V4h8v2','M6 6l1 14h10l1-14'],18));
+    delBtn.addEventListener('click',function(e){
+      e.stopPropagation();
+      pendingDelId=(pendingDelId===c.id)?null:c.id;
+      renderDrawer();
+    });
+    row.appendChild(openBtn);
+    row.appendChild(delBtn);
+    item.appendChild(row);
+
+    if(pendingDelId===c.id){
+      var cf=el('div','conv-confirm');
+      cf.appendChild(el('span',null,'حذف المحادثة؟'));
+      var btns=el('div','conv-confirm-btns');
+      var yes=el('button','mini-btn danger','حذف');
+      yes.type='button';yes.setAttribute('aria-label','تأكيد حذف المحادثة');
+      yes.addEventListener('click',function(){deleteConversation(c.id)});
+      var no=el('button','mini-btn','إلغاء');
+      no.type='button';no.setAttribute('aria-label','إلغاء الحذف');
+      no.addEventListener('click',function(){pendingDelId=null;renderDrawer()});
+      btns.appendChild(yes);btns.appendChild(no);
+      cf.appendChild(btns);
+      item.appendChild(cf);
+    }
+    convList.appendChild(item);
+  });
+}
+
+function deleteConversation(id){
+  pendingDelId=null;
+  conversations=conversations.filter(function(c){return c.id!==id});
+  dbDelete(id);
+  if(activeId===id){startNewChat()}
+  else{renderDrawer()}
+}
+
+function loadConversation(id){
+  if(busy){return}
+  var conv=null;
+  for(var k=0;k<conversations.length;k++){
+    if(conversations[k].id===id){conv=conversations[k];break}
+  }
+  if(!conv){return}
+  activeId=conv.id;
+  items=[];
+  clearAttachment();
+  msgsEl.textContent='';
+  (conv.messages||[]).forEach(function(m){
+    if(m.role==='user'){addUser(m.text||'',m.attachmentName,m.attachmentType,null,true)}
+    else{addBot(m,true)}
+  });
+  updateEmptyState();
+  renderDrawer();
+  closeDrawer();
+  scrollDown();
+}
+
+/* ---------- Empty Start Screen ---------- */
+function buildChips(){
+  chipsEl.textContent='';
+  QUESTIONS.forEach(function(q){
+    var c=el('button','chip',q);
+    c.type='button';
+    c.addEventListener('click',function(){send(q)});
+    chipsEl.appendChild(c);
+  });
+}
+function updateEmptyState(){
+  var show=(items.length===0 && !inp.value.trim());
+  if(show){
+    if(!emptyState.parentNode){msgsEl.appendChild(emptyState)}
+    emptyState.hidden=false;
+  }else{
+    emptyState.hidden=true;
+    removeEl(emptyState);
+  }
+}
+
+/* ---------- Copy ---------- */
+function copyText(text,btn,isCodeBtn){
+  var prev=btn.textContent;
+  var ok=function(){
+    if(isCodeBtn){
+      btn.textContent='تم النسخ ✓';
+      setTimeout(function(){btn.textContent=prev},1500);
+    }else{
+      btn.setAttribute('aria-pressed','true');
+      btn.textContent='';
+      btn.appendChild(svgIcon(['M20 6L9 17l-5-5'],20));
+      setTimeout(function(){
+        btn.setAttribute('aria-pressed','false');
+        btn.textContent='';
+        btn.appendChild(svgIcon(['M9 9h11v11H9z','M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1'],20));
+      },1500);
+    }
+  };
+  var fallback=function(){
+    var t=document.createElement('textarea');t.value=text;t.setAttribute('readonly','');
+    t.style.position='fixed';t.style.opacity='0';document.body.appendChild(t);t.select();
+    try{document.execCommand('copy');ok()}catch(e){}
+    document.body.removeChild(t);
+  };
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(text).then(ok,fallback);
+  }else{fallback()}
+}
+
+/* ---------- Safe Markdown Renderer (DOM nodes only) ---------- */
 function inline(parent,text){
   var re=/(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))/g,last=0,m;
   while((m=re.exec(text))){
@@ -442,14 +1863,18 @@ function inline(parent,text){
     var tok=m[0];
     if(tok.charAt(0)==='`'){parent.appendChild(el('code','ic',tok.slice(1,-1)))}
     else if(tok.slice(0,2)==='**'){parent.appendChild(el('strong',null,tok.slice(2,-2)))}
-    else{var mm=/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/.exec(tok),a=el('a',null,mm[1]);a.href=mm[2];a.target='_blank';a.rel='noopener noreferrer';parent.appendChild(a)}
+    else{
+      var mm=/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/.exec(tok),a=el('a',null,mm[1]);
+      a.href=mm[2];a.target='_blank';a.rel='noopener noreferrer';parent.appendChild(a);
+    }
     last=re.lastIndex;
   }
   if(last<text.length){parent.appendChild(document.createTextNode(text.slice(last)))}
 }
 function codeBlock(lang,code){
-  var box=el('div','code'),hd=el('div','code-h'),btn=el('button','act','نسخ');
-  btn.type='button';btn.addEventListener('click',function(){copyText(code,btn)});
+  var box=el('div','code'),hd=el('div','code-h'),btn=el('button','code-copy','نسخ');
+  btn.type='button';btn.setAttribute('aria-label','نسخ الكود');
+  btn.addEventListener('click',function(){copyText(code,btn,true)});
   hd.appendChild(el('span',null,lang||'code'));hd.appendChild(btn);
   var pre=el('pre');pre.appendChild(el('code',null,code));
   box.appendChild(hd);box.appendChild(pre);return box;
@@ -479,118 +1904,323 @@ function renderMd(root,text){
   flush();
 }
 
-/* ---------- messages ---------- */
-function removeEl(n){if(n&&n.parentNode){n.parentNode.removeChild(n)}}
+/* ---------- Messages ---------- */
 function clearErr(it){removeEl(it.errEl);it.errEl=null}
-function truncate(i){for(var k=items.length-1;k>=i;k--){removeEl(items[k].el);removeEl(items[k].errEl)}items.length=i}
-
-function addUser(text){
-  var row=el('div','row me'),b=el('div','m me');b.dir='auto';b.textContent=text;row.appendChild(b);
-  var it={role:'user',text:text,el:row,errEl:null},acts=el('div','acts'),eb=el('button','act','تعديل');
-  eb.type='button';eb.addEventListener('click',function(){startEdit(items.indexOf(it))});
-  acts.appendChild(eb);row.appendChild(acts);msgsEl.appendChild(row);items.push(it);scrollDown();return it;
+function truncate(i){
+  for(var k=items.length-1;k>=i;k--){removeEl(items[k].el);removeEl(items[k].errEl)}
+  items.length=i;
 }
-function addBot(res){
-  var row=el('div','row bot'),b=el('div','m bot');
-  if(res.text){renderMd(b,res.text)}
-  (res.images||[]).forEach(function(im){
-    if(im&&/^image\/(png|jpeg|webp|gif)$/.test(im.mime)&&/^[A-Za-z0-9+\/=\s]+$/.test(im.data||'')){
-      var img=document.createElement('img');img.src='data:'+im.mime+';base64,'+im.data;img.alt='صورة مولّدة بالذكاء الاصطناعي';b.appendChild(img);
-    }
-  });
+
+function addUser(text,attName,attType,liveFile,skipSave){
+  var wrap=el('div','msg-user-wrap'),bubble=el('div','msg-user');
+  if(attName){
+    var tag=el('div','msg-att-tag');
+    tag.appendChild(svgIcon(attType==='image'
+      ?['M3 3h18v18H3z','M8.5 8.5a1.5 1.5 0 1 0 0 .01','M21 15l-5-5L5 21']
+      :['M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z','M14 2v6h6'],15));
+    tag.appendChild(el('span',null,attName));
+    bubble.appendChild(tag);
+  }
+  if(text){
+    var p=el('div');p.dir='auto';p.textContent=text;
+    bubble.appendChild(p);
+  }else if(!attName){
+    bubble.textContent='';
+  }
+  wrap.appendChild(bubble);
+  msgsEl.appendChild(wrap);
+  var it={
+    role:'user',text:text||'',attachmentName:attName||null,attachmentType:attType||null,
+    liveFile:liveFile||null,el:wrap,errEl:null
+  };
+  items.push(it);
+  updateEmptyState();
+  scrollDown();
+  if(!skipSave){saveActiveConversation()}
+  return it;
+}
+
+function addBot(res,skipSave){
+  var wrap=el('div','msg-bot-wrap');
+  if(res.searched){
+    var sn=el('div','searched-note');
+    sn.appendChild(svgIcon(['M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z','M21 21l-4.35-4.35'],14));
+    sn.appendChild(el('span',null,'بحثت في الويب'));
+    wrap.appendChild(sn);
+  }
+  var body=el('div','msg-bot');
+  if(res.text){renderMd(body,res.text)}
   if(res.sources&&res.sources.length){
     var s=el('div','src');s.appendChild(el('span','src-l','المصادر:'));
     res.sources.forEach(function(x){
-      if(typeof x.uri==='string'&&/^https?:\/\//.test(x.uri)){var a=el('a',null,x.title||x.uri);a.href=x.uri;a.target='_blank';a.rel='noopener noreferrer';s.appendChild(a)}
+      if(typeof x.uri==='string'&&/^https?:\/\//.test(x.uri)){
+        var a=el('a',null,x.title||x.uri);
+        a.href=x.uri;a.target='_blank';a.rel='noopener noreferrer';s.appendChild(a);
+      }
     });
-    b.appendChild(s);
+    body.appendChild(s);
   }
   if(res.searchHtml){
-    var f=document.createElement('iframe');f.className='sugg';f.setAttribute('sandbox','allow-popups allow-popups-to-escape-sandbox');
-    f.setAttribute('title','اقتراحات بحث Google');f.srcdoc=res.searchHtml;b.appendChild(f);
+    var f=document.createElement('iframe');
+    f.className='sugg';
+    f.setAttribute('sandbox','allow-popups allow-popups-to-escape-sandbox');
+    f.setAttribute('title','اقتراحات بحث Google');
+    f.srcdoc=res.searchHtml;
+    body.appendChild(f);
   }
-  row.appendChild(b);
-  var it={role:'model',text:res.text||'',el:row,errEl:null},acts=el('div','acts');
-  if(res.text){var cb=el('button','act','نسخ');cb.type='button';cb.addEventListener('click',function(){copyText(res.text,cb)});acts.appendChild(cb)}
-  items.forEach(function(p){if(p.regen){removeEl(p.regen);p.regen=null}});
-  var rb=el('button','act','إعادة توليد');rb.type='button';rb.addEventListener('click',function(){regenerate(items.indexOf(it))});
-  acts.appendChild(rb);it.regen=rb;
-  row.appendChild(acts);msgsEl.appendChild(row);items.push(it);scrollDown();return it;
-}
-function typing(){
-  var row=el('div','row bot'),b=el('div','m bot wait'),d=el('span','dots');
-  for(var k=0;k<3;k++){d.appendChild(document.createElement('span'))}
-  b.appendChild(d);row.appendChild(b);msgsEl.appendChild(row);scrollDown();return {row:row,bubble:b};
-}
-function welcome(){
-  var row=el('div','row bot'),b=el('div','m bot');
-  b.dir='auto';b.textContent='أهلًا! أنا مساعدك الذكي. اسألني في أي موضوع: شرح، برمجة، وظائف ومهارات، أو أي حاجة تانية. بقدر أبحث في الإنترنت لو سؤالك عن معلومة حديثة. اختار سؤال من تحت أو اكتب سؤالك.';
-  row.appendChild(b);msgsEl.appendChild(row);
-  chipsEl.textContent='';chipsEl.style.display='flex';
-  QUESTIONS.forEach(function(q){var c=el('button','chip',q);c.type='button';c.addEventListener('click',function(){send(q)});chipsEl.appendChild(c)});
+  wrap.appendChild(body);
+
+  var it={
+    role:'model',
+    text:res.text||'',
+    searched:Boolean(res.searched),
+    sources:res.sources||[],
+    searchHtml:res.searchHtml||'',
+    feedback:res.feedback||null,
+    el:wrap,
+    errEl:null
+  };
+
+  var acts=el('div','bot-acts');
+  var cp=el('button','act-icon');
+  cp.type='button';cp.setAttribute('aria-label','نسخ الإجابة');cp.setAttribute('aria-pressed','false');
+  cp.appendChild(svgIcon(['M9 9h11v11H9z','M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1'],20));
+  cp.addEventListener('click',function(){copyText(it.text,cp,false)});
+
+  var up=el('button','act-icon');
+  up.type='button';up.setAttribute('aria-label','إجابة مفيدة');
+  up.setAttribute('aria-pressed',String(it.feedback==='up'));
+  up.appendChild(svgIcon(['M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3H14z','M7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3'],20));
+
+  var dn=el('button','act-icon');
+  dn.type='button';dn.setAttribute('aria-label','إجابة غير مفيدة');
+  dn.setAttribute('aria-pressed',String(it.feedback==='down'));
+  dn.appendChild(svgIcon(['M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3H10z','M17 2h2.67A2.31 2.31 0 0 1 22 4v7a2.31 2.31 0 0 1-2.33 2H17'],20));
+
+  up.addEventListener('click',function(){
+    it.feedback=(it.feedback==='up')?null:'up';
+    up.setAttribute('aria-pressed',String(it.feedback==='up'));
+    dn.setAttribute('aria-pressed','false');
+    saveActiveConversation();
+  });
+  dn.addEventListener('click',function(){
+    it.feedback=(it.feedback==='down')?null:'down';
+    dn.setAttribute('aria-pressed',String(it.feedback==='down'));
+    up.setAttribute('aria-pressed','false');
+    saveActiveConversation();
+  });
+
+  var rt=el('button','act-icon');
+  rt.type='button';rt.setAttribute('aria-label','إعادة المحاولة');
+  rt.appendChild(svgIcon(['M21 12a9 9 0 1 1-2.64-6.36','M21 3v6h-6'],20));
+  rt.addEventListener('click',function(){retryReply(items.indexOf(it))});
+
+  acts.appendChild(cp);acts.appendChild(up);acts.appendChild(dn);acts.appendChild(rt);
+  wrap.appendChild(acts);
+  msgsEl.appendChild(wrap);
+  items.push(it);
+  scrollDown();
+  if(!skipSave){saveActiveConversation()}
+  return it;
 }
 
-function setBusy(v){busy=v;sendBtn.disabled=v;inp.disabled=v;if(!v){inp.focus()}}
+function typing(){
+  var wrap=el('div','msg-bot-wrap'),line=el('div','wait-line'),d=el('span','dots');
+  for(var k=0;k<3;k++){d.appendChild(document.createElement('span'))}
+  line.appendChild(d);wrap.appendChild(line);msgsEl.appendChild(wrap);scrollDown();
+  return {row:wrap,line:line};
+}
+
+function setBusy(v){
+  busy=v;
+  sendBtn.disabled=v;
+  plusBtn.disabled=v;
+  inp.disabled=v;
+  if(!v){inp.focus()}
+}
+
 function buildHistory(upTo){
   var out=[];
   for(var k=0;k<upTo;k++){
     var a=items[k],b=items[k+1];
-    if(a.role==='user'&&b&&b.role==='model'&&k+1<upTo){out.push({role:'user',text:a.text});out.push({role:'model',text:b.text||'[تم إنشاء صورة]'});k++}
+    if(a.role==='user'&&b&&b.role==='model'&&k+1<upTo){
+      var uText=(a.text||'').trim();
+      if(a.attachmentName){
+        var note='[المستخدم رفع ملف: '+a.attachmentName+']';
+        uText=uText?(note+'\n'+uText):note;
+      }
+      out.push({role:'user',text:uText});
+      out.push({role:'model',text:b.text||''});
+      k++;
+    }
   }
-  return out.slice(-16);
+  return out.slice(-MAX_HIST);
 }
+
 function fail(it,msg){
   clearErr(it);
-  var row=el('div','row bot'),b=el('div','m err'),rb=el('button','act','إعادة المحاولة');
-  b.setAttribute('role','alert');b.appendChild(el('span',null,msg));rb.type='button';
+  var wrap=el('div','msg-bot-wrap'),box=el('div','msg-err'),rb=el('button','err-retry','إعادة المحاولة');
+  box.setAttribute('role','alert');
+  box.appendChild(el('span',null,msg));
+  rb.type='button';
   rb.addEventListener('click',function(){if(!busy){ask(items.indexOf(it))}});
-  b.appendChild(rb);row.appendChild(b);msgsEl.appendChild(row);it.errEl=row;scrollDown();setBusy(false);
+  box.appendChild(rb);wrap.appendChild(box);msgsEl.appendChild(wrap);
+  it.errEl=wrap;scrollDown();setBusy(false);
 }
+
 function ask(i){
   var it=items[i];clearErr(it);setBusy(true);
-  var w=typing(),t1=setTimeout(function(){w.bubble.textContent='السيرفر بيصحى من النوم أو الرد بياخد وقت، ثواني...'},8000);
-  var ctrl=new AbortController(),t2=setTimeout(function(){ctrl.abort()},110000);
+  var w=typing(),t1=setTimeout(function(){w.line.textContent='السيرفر بيصحى أو الرد بياخد وقت، ثواني...'},8000);
+  var ctrl=new AbortController(),t2=setTimeout(function(){ctrl.abort()},120000);
   var done=function(){clearTimeout(t1);clearTimeout(t2);removeEl(w.row)};
   if(navigator.onLine===false){done();fail(it,'مفيش اتصال بالإنترنت. اتأكد من الشبكة وجرّب تاني.');return}
-  fetch('/chat',{method:'POST',headers:{'Content-Type':'application/json'},signal:ctrl.signal,
-    body:JSON.stringify({message:it.text,history:buildHistory(i),search:searchOn,image:imageOn})})
+
+  var reqOpts={signal:ctrl.signal};
+  var msgToSend=it.text||'';
+  if(!it.liveFile&&it.attachmentName){
+    var note='[المستخدم رفع ملف: '+it.attachmentName+']';
+    msgToSend=msgToSend?(note+'\n'+msgToSend):note;
+  }
+  var hist=buildHistory(i);
+  if(it.liveFile){
+    var fd=new FormData();
+    fd.append('message',msgToSend);
+    fd.append('history',JSON.stringify(hist));
+    fd.append('file',it.liveFile,it.liveFile.name);
+    reqOpts.method='POST';
+    reqOpts.body=fd;
+  }else{
+    reqOpts.method='POST';
+    reqOpts.headers={'Content-Type':'application/json'};
+    reqOpts.body=JSON.stringify({message:msgToSend,history:hist});
+  }
+
+  fetch('/chat',reqOpts)
   .then(function(r){return r.json().catch(function(){return {error:'رد غير متوقع من السيرفر.'}})})
   .then(function(j){
     done();
-    if(j&&typeof j.reply==='string'){addBot({text:j.reply,images:j.images,sources:j.sources,searchHtml:j.search_html});setBusy(false)}
-    else{fail(it,(j&&j.error)||'حصلت مشكلة. جرّب تاني.')}
+    if(j&&typeof j.reply==='string'){
+      addBot({text:j.reply,searched:Boolean(j.searched),sources:j.sources,searchHtml:j.search_html});
+      setBusy(false);
+    }else{
+      fail(it,(j&&j.error)||'حصلت مشكلة. جرّب تاني.');
+    }
   })
   .catch(function(){done();fail(it,'تعذّر الاتصال بالمساعد. اتأكد من الإنترنت وجرّب تاني.')});
 }
+
 function send(text){
-  text=(text||'').trim();if(!text||busy){return}
-  if(editIndex!==null){truncate(editIndex);editIndex=null;editBar.classList.remove('on')}
-  else if(items.length&&items[items.length-1].role==='user'){clearErr(items[items.length-1])}
-  chipsEl.style.display='none';inp.value='';autosize();
-  addUser(text);ask(items.length-1);
+  if(busy){return}
+  text=(text||'').trim();
+  if(!text&&!pendingAtt){return}
+  showAttachErr('');
+  closePlusMenu();
+  if(items.length&&items[items.length-1].role==='user'){clearErr(items[items.length-1])}
+  var att=pendingAtt;
+  clearAttachment();
+  inp.value='';autosize();
+  addUser(text,att?att.name:null,att?att.kind:null,att?att.file:null);
+  ask(items.length-1);
 }
-function startEdit(i){
-  if(busy||i<0){return}
-  editIndex=i;inp.value=items[i].text;autosize();editBar.classList.add('on');inp.focus();
-}
-function cancelEdit(){editIndex=null;editBar.classList.remove('on');inp.value='';autosize()}
-function regenerate(i){
+
+function retryReply(i){
   if(busy||i<1){return}
-  truncate(i);ask(i-1);
+  truncate(i);
+  saveActiveConversation();
+  ask(i-1);
 }
+
+function startNewChat(){
+  if(busy){return}
+  activeId=null;
+  items=[];
+  clearAttachment();
+  showAttachErr('');
+  msgsEl.textContent='';
+  inp.value='';autosize();
+  updateEmptyState();
+  renderDrawer();
+  closeDrawer();
+  inp.focus();
+}
+
+/* ---------- Plus menu & Attachments ---------- */
+function closePlusMenu(){
+  plusMenu.hidden=true;
+  plusBtn.setAttribute('aria-expanded','false');
+}
+function togglePlusMenu(){
+  var open=plusMenu.hidden;
+  plusMenu.hidden=!open;
+  plusBtn.setAttribute('aria-expanded',String(open));
+}
+function showAttachErr(msg){
+  if(msg){attachErr.textContent=msg;attachErr.hidden=false}
+  else{attachErr.textContent='';attachErr.hidden=true}
+}
+function clearAttachment(){
+  pendingAtt=null;
+  if(thumbUrl){try{URL.revokeObjectURL(thumbUrl)}catch(e){}thumbUrl=null}
+  attachThumb.hidden=true;attachThumb.removeAttribute('src');
+  attachNameEl.textContent='';
+  attachRow.hidden=true;
+  pickImg.value='';pickFile.value='';
+}
+function setAttachment(file,kind){
+  showAttachErr('');
+  if(!file){return}
+  var name=file.name||'ملف';
+  var ext=(name.lastIndexOf('.')>=0)?name.slice(name.lastIndexOf('.')).toLowerCase():'';
+  if(file.size>MAX_UPLOAD_BYTES){
+    showAttachErr('حجم الملف كبير جدًا. الحد الأقصى المسموح به حوالي 40 ميجابايت.');
+    return;
+  }
+  if(kind==='image'){
+    var okImg=ALLOWED_IMG.test(file.type||'')||/^\.(png|jpe?g|webp|gif)$/.test(ext);
+    if(!okImg){
+      showAttachErr('صيغة الصورة غير مدعومة. الصيغ المدعومة: PNG و JPEG و WEBP و GIF.');
+      return;
+    }
+    clearAttachment();
+    pendingAtt={file:file,name:name,kind:'image'};
+    try{
+      thumbUrl=URL.createObjectURL(file);
+      attachThumb.src=thumbUrl;attachThumb.alt=name;attachThumb.hidden=false;
+    }catch(e){attachThumb.hidden=true}
+  }else{
+    if(ext==='.doc'||ext==='.xls'||file.type==='application/msword'||file.type==='application/vnd.ms-excel'){
+      showAttachErr('ملفات .doc و .xls القديمة غير مدعومة. من فضلك احفظ الملف بصيغة .docx أو .xlsx أو PDF.');
+      return;
+    }
+    if(!/^\.(pdf|txt|docx|xlsx)$/.test(ext)){
+      showAttachErr('نوع الملف غير مدعوم. الصيغ المدعومة: PDF و TXT و DOCX و XLSX.');
+      return;
+    }
+    clearAttachment();
+    pendingAtt={file:file,name:name,kind:'file'};
+    attachThumb.hidden=true;
+  }
+  attachNameEl.textContent=name;
+  attachRow.hidden=false;
+  inp.focus();
+}
+
+plusBtn.addEventListener('click',function(e){e.stopPropagation();if(!busy){togglePlusMenu()}});
+optImage.addEventListener('click',function(){closePlusMenu();pickImg.click()});
+optFile.addEventListener('click',function(){closePlusMenu();pickFile.click()});
+pickImg.addEventListener('change',function(){if(pickImg.files&&pickImg.files[0]){setAttachment(pickImg.files[0],'image')}});
+pickFile.addEventListener('change',function(){if(pickFile.files&&pickFile.files[0]){setAttachment(pickFile.files[0],'file')}});
+attachRm.addEventListener('click',clearAttachment);
+document.addEventListener('click',function(e){
+  if(!plusMenu.hidden&&!plusMenu.contains(e.target)&&!plusBtn.contains(e.target)){closePlusMenu()}
+});
 
 form.addEventListener('submit',function(e){e.preventDefault();send(inp.value)});
 inp.addEventListener('keydown',function(e){if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();send(inp.value)}});
-inp.addEventListener('input',autosize);
-$('editcancel').addEventListener('click',cancelEdit);
-$('newchat').addEventListener('click',function(){if(busy){return}items=[];editIndex=null;editBar.classList.remove('on');msgsEl.textContent='';inp.value='';autosize();welcome()});
-searchBtn.addEventListener('click',function(){searchOn=!searchOn;searchBtn.setAttribute('aria-pressed',String(searchOn))});
-imageBtn.addEventListener('click',function(){
-  imageOn=!imageOn;imageBtn.setAttribute('aria-pressed',String(imageOn));
-  inp.placeholder=imageOn?'صف الصورة اللي عايزها...':'اكتب سؤالك هنا...';
-});
+inp.addEventListener('input',function(){autosize();updateEmptyState()});
+$('newchat').addEventListener('click',startNewChat);
 
-/* ---------- install as an app (PWA) ---------- */
+/* ---------- Install as an app (PWA) ---------- */
 var installBtn=$('install'),instModal=$('instmodal'),instBody=$('instbody'),instWhere=$('instwhere'),instClose=$('instclose');
 var deferredPrompt=null,lastFocus=null;
 var inFrame=false;try{inFrame=window.self!==window.top}catch(e){inFrame=true}
@@ -601,15 +2231,13 @@ var isAndroid=/Android/i.test(ua);
 var isSafari=/safari/i.test(ua)&&!/chrome|chromium|crios|fxios|edg|android/i.test(ua);
 function showInstall(){if(!inFrame&&!standalone){installBtn.hidden=false}}
 function installSteps(){
-  if(isIOS){return {where:'على الآيفون أو الآيباد:',steps:['اضغط زر المشاركة ⬆️ (في Safari تحت، وفي Chrome فوق جنب شريط العنوان).','اختار «إضافة إلى الشاشة الرئيسية» (Add to Home Screen).','اضغط «إضافة»، وهتلاقي أيقونة المساعد على الشاشة الرئيسية.','لو مش لاقي الخيار ده، افتح الرابط في Safari وجرّب تاني.']}
-  }
-  if(isAndroid){return {where:'على أندرويد (Chrome):',steps:['اضغط على النقط التلاتة ⋮ فوق.','اختار «تثبيت التطبيق» أو «إضافة إلى الشاشة الرئيسية».','أكّد، وهتلاقي الأيقونة على الشاشة الرئيسية.']}
-  }
-  if(isSafari){return {where:'على ماك (Safari):',steps:['من قايمة File اختار «Add to Dock».','اضغط «Add»، وهيظهر المساعد كتطبيق في الـ Dock.']}
-  }
-  return {where:'على الكمبيوتر (Chrome أو Edge):',steps:['دوس على أيقونة التثبيت 🖥️ في آخر شريط العنوان.','أو من قايمة ⋮ اختار «تثبيت المساعد الذكي».','أكّد، وهيفتح كتطبيق مستقل وتلاقيه في قايمة Start.']}
+  if(isIOS){return {where:'على الآيفون أو الآيباد:',steps:['اضغط زر المشاركة (في Safari تحت، وفي Chrome فوق جنب شريط العنوان).','اختار «إضافة إلى الشاشة الرئيسية» (Add to Home Screen).','اضغط «إضافة»، وهتلاقي أيقونة Solo Living على الشاشة الرئيسية.','لو مش لاقي الخيار ده، افتح الرابط في Safari وجرّب تاني.']}}
+  if(isAndroid){return {where:'على أندرويد (Chrome):',steps:['اضغط على النقط التلاتة ⋮ فوق.','اختار «تثبيت التطبيق» أو «إضافة إلى الشاشة الرئيسية».','أكّد، وهتلاقي الأيقونة على الشاشة الرئيسية.']}}
+  if(isSafari){return {where:'على ماك (Safari):',steps:['من قايمة File اختار «Add to Dock».','اضغط «Add»، وهيظهر التطبيق في الـ Dock.']}}
+  return {where:'على الكمبيوتر (Chrome أو Edge):',steps:['دوس على أيقونة التثبيت في آخر شريط العنوان.','أو من قايمة ⋮ اختار «تثبيت Solo Living».','أكّد، وهيفتح كتطبيق مستقل.']}
 }
 function openInstall(){
+  closeDrawer();
   var s=installSteps();instWhere.textContent=s.where;instBody.textContent='';
   s.steps.forEach(function(t){instBody.appendChild(el('li',null,t))});
   lastFocus=document.activeElement;instModal.hidden=false;instClose.focus();
@@ -627,11 +2255,16 @@ installBtn.addEventListener('click',function(){
 });
 instClose.addEventListener('click',closeInstall);
 instModal.addEventListener('click',function(e){if(e.target===instModal){closeInstall()}});
-document.addEventListener('keydown',function(e){if(e.key==='Escape'){closeInstall()}});
+document.addEventListener('keydown',function(e){
+  if(e.key==='Escape'){closePlusMenu();closeInstall();closeDrawer()}
+});
 if('serviceWorker' in navigator&&(location.protocol==='https:'||location.hostname==='localhost'||location.hostname==='127.0.0.1')){
   window.addEventListener('load',function(){try{navigator.serviceWorker.register('/sw.js').catch(function(){})}catch(e){}});
 }
-welcome();
+
+buildChips();
+updateEmptyState();
+dbLoadAll().then(function(list){conversations=list;renderDrawer()});
 })();
 </script>
 </body>
@@ -954,17 +2587,17 @@ ICONS = {
 
 MANIFEST_JSON = json.dumps({
     "id": "/",
-    "name": "المساعد الذكي",
-    "short_name": "المساعد الذكي",
-    "description": "مساعد ذكي للموارد البشرية وسوق الوظائف والمهارات، مدعوم بنموذج Gemini من Google",
+    "name": "Solo Living",
+    "short_name": "Solo Living",
+    "description": "مساعد Solo Living الذكي للوظائف والمهارات والبرمجة والحياة اليومية، مدعوم بنموذج Gemini من Google",
     "lang": "ar",
     "dir": "rtl",
     "start_url": "/?source=app",
     "scope": "/",
     "display": "standalone",
     "orientation": "any",
-    "background_color": "#0a1511",
-    "theme_color": "#0a1511",
+    "background_color": "#151515",
+    "theme_color": "#151515",
     "categories": ["productivity", "business", "education"],
     "icons": [
         {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
@@ -1012,8 +2645,58 @@ self.addEventListener('fetch', function (e) {
 
 
 # ------------------------------------------------------------------- server
+def _parse_chat_request(content_type, raw_body):
+    ctype = (content_type or "").strip()
+    if ctype.lower().startswith("multipart/form-data"):
+        header = b"Content-Type: " + ctype.encode("latin-1", "replace") + b"\r\nMIME-Version: 1.0\r\n\r\n"
+        msg = email.parser.BytesParser().parsebytes(header + raw_body)
+        if not msg.is_multipart():
+            raise GeminiError(400, "طلب غير صالح.")
+        fields = {}
+        file_part = None
+        for part in msg.get_payload():
+            name = part.get_param("name", header="Content-Disposition")
+            if not name:
+                continue
+            fname = part.get_filename()
+            data = part.get_payload(decode=True)
+            if data is None:
+                data = b""
+            if fname is not None or name == "file":
+                file_part = (fname or "file", part.get_content_type() or "", data)
+            else:
+                fields[name] = data.decode("utf-8", "replace")
+        history = []
+        if "history" in fields and fields["history"].strip():
+            try:
+                history = json.loads(fields["history"])
+            except Exception:
+                raise GeminiError(400, "طلب غير صالح.")
+        search_flag = fields.get("search", "true").lower() != "false"
+        return fields.get("message", ""), history, file_part, search_flag
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        raise GeminiError(400, "طلب غير صالح.")
+    if not isinstance(payload, dict):
+        raise GeminiError(400, "طلب غير صالح.")
+    att_obj = payload.get("attachment")
+    file_part = None
+    if att_obj is not None:
+        if not isinstance(att_obj, dict) or not isinstance(att_obj.get("data"), str):
+            raise GeminiError(400, "بيانات المرفق غير صالحة.")
+        try:
+            raw_att = base64.b64decode(att_obj["data"], validate=True)
+        except Exception:
+            raise GeminiError(400, "بيانات المرفق غير صالحة.")
+        file_part = (str(att_obj.get("name") or "file"), str(att_obj.get("mime") or ""), raw_att)
+    search_flag = payload.get("search", True) is not False
+    return payload.get("message"), payload.get("history"), file_part, search_flag
+
+
 class Handler(BaseHTTPRequestHandler):
-    server_version = "AIAssistant/2.0"
+    server_version = "SoloLiving/2.0"
 
     def _send(self, status, body, ctype="application/json; charset=utf-8", extra=None):
         data = body if isinstance(body, bytes) else body.encode("utf-8")
@@ -1048,8 +2731,14 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             self._send(200, PAGE, "text/html; charset=utf-8")
         elif path == "/health":
-            self._json(200, {"ok": True, "key_configured": bool(API_KEY), "model": MODEL,
-                             "fallback_model": FALLBACK_MODEL, "search": USE_SEARCH, "image_model": IMAGE_MODEL})
+            self._json(200, {
+                "ok": True,
+                "key_configured": bool(API_KEY),
+                "model": MODEL,
+                "fallback_model": FALLBACK_MODEL,
+                "search_model": SEARCH_MODEL,
+                "search": USE_SEARCH,
+            })
         elif path == "/manifest.webmanifest":
             self._send(200, MANIFEST_JSON, "application/manifest+json; charset=utf-8", {"Cache-Control": "no-cache"})
         elif path == "/sw.js":
@@ -1066,42 +2755,60 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             length = 0
-        if length <= 0 or length > MAX_BODY_BYTES:
-            return self._json(400, {"error": "طلب غير صالح أو كبير زيادة."})
+        if length <= 0:
+            return self._json(400, {"error": "طلب غير صالح."})
+        if length > MAX_ATTACHMENT_BODY_BYTES:
+            return self._json(413, {"error": "حجم الطلب أو الملف المرفق كبير جدًا (الحد الأقصى حوالي 40 ميجابايت)."})
+
+        raw_body = self.rfile.read(length)
         try:
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
-        except Exception:
+            message, history, file_part, search_flag = _parse_chat_request(self.headers.get("Content-Type", ""), raw_body)
+        except GeminiError as e:
+            return self._json(e.status, {"error": e.public_message})
+
+        if file_part is None and length > MAX_BODY_BYTES:
+            return self._json(400, {"error": "طلب غير صالح أو كبير زيادة."})
+
+        attachment = None
+        if file_part is not None:
+            try:
+                attachment = _prepare_attachment(file_part[0], file_part[1], file_part[2])
+            except GeminiError as e:
+                return self._json(e.status, {"error": e.public_message})
+
+        if message is None:
+            message = ""
+        if not isinstance(message, str):
             return self._json(400, {"error": "طلب غير صالح."})
-        if not isinstance(payload, dict):
-            return self._json(400, {"error": "طلب غير صالح."})
-        message = payload.get("message")
-        if not isinstance(message, str) or not message.strip():
-            return self._json(400, {"error": "اكتب سؤالك الأول."})
         message = message.strip()
+        if not message and not attachment:
+            return self._json(400, {"error": "اكتب سؤالك الأول."})
         if len(message) > MAX_MSG_CHARS:
             return self._json(400, {"error": "الرسالة طويلة. اختصرها لأقل من %d حرف." % MAX_MSG_CHARS})
-        want_image = payload.get("image") is True
-        want_search = USE_SEARCH and payload.get("search", True) is not False
-        if not allow_request(self._client_ip(), IMAGE_COST if want_image else 1):
+
+        want_search = USE_SEARCH and search_flag
+        if not allow_request(self._client_ip(), 1):
             return self._json(429, {"error": "وصلت للحد المسموح من الرسائل حاليًا. جرّب بعد شوية."})
         try:
-            if want_image:
-                out = ask_image(message)
-            else:
-                out = ask_gemini(build_contents(message, payload.get("history")), want_search)
+            contents = build_contents(message, history, attachment)
+            out = ask_gemini(contents, want_search, has_media=bool(attachment and attachment["is_media"]))
         except GeminiError as e:
             return self._json(e.status, {"error": e.public_message})
         except Exception as e:
             print("[server] unexpected: %r" % (e,), file=sys.stderr)
             return self._json(500, {"error": "حصلت مشكلة غير متوقعة."})
-        self._json(200, {"reply": out["text"], "sources": out.get("sources", []),
-                         "search_html": out.get("search_html", ""), "images": out.get("images", [])})
+        self._json(200, {
+            "reply": out["text"],
+            "sources": out.get("sources", []),
+            "search_html": out.get("search_html", ""),
+            "searched": bool(out.get("searched", False)),
+        })
 
     def log_message(self, fmt, *args):  # keep logs short, never log message text
         sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
 
 
 if __name__ == "__main__":
-    print("Assistant running on port %d | model=%s | image=%s | search=%s | key=%s" % (
-        PORT, MODEL, IMAGE_MODEL, "on" if USE_SEARCH else "off", "set" if API_KEY else "MISSING"))
+    print("Solo Living running on port %d | model=%s | search_model=%s | search=%s | key=%s" % (
+        PORT, MODEL, SEARCH_MODEL, "on" if USE_SEARCH else "off", "set" if API_KEY else "MISSING"))
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
