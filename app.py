@@ -14,7 +14,7 @@ Endpoints
 Optional environment variables
   GEMINI_MODEL, GEMINI_FALLBACK_MODEL   chat models (default gemini-3.1-flash-lite, gemini-2.5-flash-lite)
   GEMINI_SEARCH_MODEL                   stronger model for web search (default gemini-2.5-flash)
-  BUILT_BY, PROJECT_NAME                who/what the assistant says it belongs to (default PROJECT_NAME=Solo Living)
+  BUILT_BY, PROJECT_NAME                who/what the assistant says it belongs to (default PROJECT_NAME=Solo Leveling)
   ENABLE_SEARCH=0                       turn automatic Google Search grounding off
   PER_IP_LIMIT, GLOBAL_LIMIT            usage limits (defaults 30 per 10 min per visitor, 400 per hour in total)
 """
@@ -80,7 +80,7 @@ _UNSUPPORTED_LEGACY_MSG = "ملفات .doc و .xls القديمة غير مدع�
 _UNSUPPORTED_TYPE_MSG = "نوع الملف غير مدعوم. الأنواع المدعومة: الصور (PNG/JPEG/WEBP/GIF)، وPDF، وTXT، وDOCX، وXLSX."
 
 _BASE_PROMPT = (
-    "You are the Solo Living assistant. You help with jobs, skills, programming and everyday life.\n"
+    "You are the Solo Leveling assistant. You help with jobs, skills, programming and everyday life.\n"
     "- Reply in the user's language and dialect (if they write Egyptian Arabic, reply in simple Egyptian Arabic).\n"
     "- Start with the answer directly, with no intro and no restating the question.\n"
     "- Simple question: one or two sentences. Bigger question: short paragraphs.\n"
@@ -675,15 +675,15 @@ PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Solo Living</title>
-<meta name="description" content="Solo Living - مساعد ذكي للوظائف والمهارات والبرمجة والحياة اليومية">
+<title>Solo Leveling</title>
+<meta name="description" content="Solo Leveling - مساعد ذكي للوظائف والمهارات والبرمجة والحياة اليومية">
 <meta name="theme-color" content="#151515" id="themecolor">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" type="image/png" href="/icon-192.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-title" content="Solo Living">
+<meta name="apple-mobile-web-app-title" content="Solo Leveling">
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -1225,7 +1225,7 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
 /* ---------- Input box & attachment menu ---------- */
 .composer-wrap{
   width:100%;
-  padding:4px 16px 10px;
+  padding:4px 16px 16px;
   position:relative;
   flex-shrink:0;
 }
@@ -1387,14 +1387,6 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
 :root[data-theme=light] .plus-btn{color:var(--text)}
 .plus-btn:hover{background:var(--hover-bg)}
 
-.disclaimer{
-  font-size:12px;
-  color:var(--muted);
-  text-align:center;
-  margin-top:8px;
-  line-height:1.4;
-}
-
 /* ---------- Install instructions modal ---------- */
 .modal{
   position:fixed;
@@ -1469,7 +1461,7 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
       <button class="icon-btn" id="menu-btn" type="button" aria-label="فتح القائمة" aria-controls="drawer" aria-expanded="false">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
       </button>
-      <div class="hdr-title">Solo Living</div>
+      <div class="hdr-title">Solo Leveling</div>
       <button class="icon-btn" id="newchat" type="button" aria-label="محادثة جديدة">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6"/><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
       </button>
@@ -1478,7 +1470,7 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
     <main class="chat-area">
       <div class="msgs" id="msgs" role="log" aria-live="polite">
         <div class="empty-state" id="empty-state">
-          <p class="empty-greet">أهلًا، أنا Solo Living. اسألني في أي موضوع.</p>
+          <p class="empty-greet">أهلًا، أنا Solo Leveling. اسألني في أي موضوع.</p>
           <div class="chips" id="chips"></div>
         </div>
       </div>
@@ -1521,7 +1513,6 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
             </button>
           </div>
         </form>
-        <p class="disclaimer">الإجابات قد تحتوي على أخطاء، راجع المعلومات المهمة.</p>
       </div>
     </main>
   </div>
@@ -1529,7 +1520,7 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
 
 <div class="modal" id="instmodal" hidden>
   <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="insttitle">
-    <h2 id="insttitle">تثبيت Solo Living كتطبيق</h2>
+    <h2 id="insttitle">تثبيت Solo Leveling كتطبيق</h2>
     <p id="instwhere"></p>
     <ol id="instbody"></ol>
     <button class="mini-btn" id="instclose" type="button">تمام</button>
@@ -1613,7 +1604,7 @@ function openDB(){
   dbPromise=new Promise(function(resolve){
     try{
       if(!window.indexedDB){memMode=true;resolve(null);return}
-      var req=window.indexedDB.open('SoloLivingDB',1);
+      var req=window.indexedDB.open('SoloLevelingDB',1);
       req.onupgradeneeded=function(e){
         try{
           var db=e.target.result;
@@ -2231,10 +2222,10 @@ var isAndroid=/Android/i.test(ua);
 var isSafari=/safari/i.test(ua)&&!/chrome|chromium|crios|fxios|edg|android/i.test(ua);
 function showInstall(){if(!inFrame&&!standalone){installBtn.hidden=false}}
 function installSteps(){
-  if(isIOS){return {where:'على الآيفون أو الآيباد:',steps:['اضغط زر المشاركة (في Safari تحت، وفي Chrome فوق جنب شريط العنوان).','اختار «إضافة إلى الشاشة الرئيسية» (Add to Home Screen).','اضغط «إضافة»، وهتلاقي أيقونة Solo Living على الشاشة الرئيسية.','لو مش لاقي الخيار ده، افتح الرابط في Safari وجرّب تاني.']}}
+  if(isIOS){return {where:'على الآيفون أو الآيباد:',steps:['اضغط زر المشاركة (في Safari تحت، وفي Chrome فوق جنب شريط العنوان).','اختار «إضافة إلى الشاشة الرئيسية» (Add to Home Screen).','اضغط «إضافة»، وهتلاقي أيقونة Solo Leveling على الشاشة الرئيسية.','لو مش لاقي الخيار ده، افتح الرابط في Safari وجرّب تاني.']}}
   if(isAndroid){return {where:'على أندرويد (Chrome):',steps:['اضغط على النقط التلاتة ⋮ فوق.','اختار «تثبيت التطبيق» أو «إضافة إلى الشاشة الرئيسية».','أكّد، وهتلاقي الأيقونة على الشاشة الرئيسية.']}}
   if(isSafari){return {where:'على ماك (Safari):',steps:['من قايمة File اختار «Add to Dock».','اضغط «Add»، وهيظهر التطبيق في الـ Dock.']}}
-  return {where:'على الكمبيوتر (Chrome أو Edge):',steps:['دوس على أيقونة التثبيت في آخر شريط العنوان.','أو من قايمة ⋮ اختار «تثبيت Solo Living».','أكّد، وهيفتح كتطبيق مستقل.']}
+  return {where:'على الكمبيوتر (Chrome أو Edge):',steps:['دوس على أيقونة التثبيت في آخر شريط العنوان.','أو من قايمة ⋮ اختار «تثبيت Solo Leveling».','أكّد، وهيفتح كتطبيق مستقل.']}
 }
 function openInstall(){
   closeDrawer();
@@ -2587,9 +2578,9 @@ ICONS = {
 
 MANIFEST_JSON = json.dumps({
     "id": "/",
-    "name": "Solo Living",
-    "short_name": "Solo Living",
-    "description": "مساعد Solo Living الذكي للوظائف والمهارات والبرمجة والحياة اليومية، مدعوم بنموذج Gemini من Google",
+    "name": "Solo Leveling",
+    "short_name": "Solo Leveling",
+    "description": "مساعد Solo Leveling الذكي للوظائف والمهارات والبرمجة والحياة اليومية، مدعوم بنموذج Gemini من Google",
     "lang": "ar",
     "dir": "rtl",
     "start_url": "/?source=app",
@@ -2696,7 +2687,7 @@ def _parse_chat_request(content_type, raw_body):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "SoloLiving/2.0"
+    server_version = "SoloLeveling/2.0"
 
     def _send(self, status, body, ctype="application/json; charset=utf-8", extra=None):
         data = body if isinstance(body, bytes) else body.encode("utf-8")
@@ -2809,6 +2800,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    print("Solo Living running on port %d | model=%s | search_model=%s | search=%s | key=%s" % (
+    print("Solo Leveling running on port %d | model=%s | search_model=%s | search=%s | key=%s" % (
         PORT, MODEL, SEARCH_MODEL, "on" if USE_SEARCH else "off", "set" if API_KEY else "MISSING"))
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
