@@ -278,10 +278,18 @@ _SEARCH_TOOL_DECL = [{
     }]
 }]
 
+_DEEP_SEARCH_PROMPT = (
+    "Break the question into 3 to 5 sub-questions, search for each, cross-check the sources, "
+    "then answer in the user's language with: a two-line summary first, then clearly headed sections "
+    "with the key facts, numbers and comparisons where relevant, then limitations or uncertainty. "
+    "Prefer recent and reputable sources. Do not invent facts or sources."
+)
+
 # ------------------------------------------------------------ rate limiting
 _lock = threading.Lock()
 _ip_hits = defaultdict(deque)
 _all_hits = deque()
+_active_req_ids = {}
 
 
 def allow_request(ip, cost=1):
@@ -301,6 +309,32 @@ def allow_request(ip, cost=1):
             _all_hits.append(now)
             hits.append(now)
         return True
+
+
+def _consume_quota_once(ip, req_id, cost=1):
+    now = time.time()
+    clean_id = req_id.strip()[:80] if isinstance(req_id, str) and req_id.strip() else ""
+    key = (ip, clean_id) if clean_id else None
+    with _lock:
+        if len(_active_req_ids) > 5000:
+            for k in [k for k, ts in _active_req_ids.items() if now - ts > PER_IP_WINDOW]:
+                del _active_req_ids[k]
+        if key and key in _active_req_ids and (now - _active_req_ids[key]) <= PER_IP_WINDOW:
+            return True
+    if not allow_request(ip, cost):
+        return False
+    if key:
+        with _lock:
+            _active_req_ids[key] = now
+    return True
+
+
+def _finish_req_id(ip, req_id):
+    clean_id = req_id.strip()[:80] if isinstance(req_id, str) and req_id.strip() else ""
+    if not clean_id:
+        return
+    with _lock:
+        _active_req_ids.pop((ip, clean_id), None)
 
 
 # -------------------------------------------------------------- attachments
@@ -542,7 +576,8 @@ def _post(model, body, timeout):
 
 def _upload_gemini_file(raw_bytes, mime_type, display_name):
     if not API_KEY:
-        raise GeminiError(503, "المساعد غير مفعّل بعد: مفتاح Gemini غير مضاف على السيرفر.")
+        print("[gemini-files] missing GEMINI_API_KEY", file=sys.stderr)
+        raise GeminiError(503, "الخدمة غير متاحة حاليًا.")
     upload_base = API_BASE.replace("/v1beta", "/upload/v1beta", 1) if "/v1beta" in API_BASE else (API_BASE + "/upload")
     start_url = "%s/files" % upload_base
     meta = json.dumps({"file": {"display_name": display_name[:120]}}).encode("utf-8")
@@ -563,7 +598,7 @@ def _upload_gemini_file(raw_bytes, mime_type, display_name):
         with urllib.request.urlopen(start_req, timeout=30) as resp:
             upload_url = resp.headers.get("X-Goog-Upload-URL") or resp.headers.get("x-goog-upload-url")
         if not upload_url:
-            raise GeminiError(502, "تعذّر بدء رفع الملف لخدمة Gemini.")
+            raise GeminiError(502, "تعذّر تجهيز الملف المرفق.")
         put_req = urllib.request.Request(
             upload_url,
             data=raw_bytes,
@@ -583,7 +618,7 @@ def _upload_gemini_file(raw_bytes, mime_type, display_name):
         raise _error_for(e.code)
     except Exception as e:
         print("[gemini-files] upload error: %r" % (e,), file=sys.stderr)
-        raise GeminiError(504, "رفع الملف استغرق وقتًا طويلًا. جرّب تاني.")
+        raise GeminiError(504, "تعذّر إرسال الملف المرفق.")
 
     file_obj = up_data.get("file") if isinstance(up_data, dict) and isinstance(up_data.get("file"), dict) else up_data
     file_name = (file_obj or {}).get("name", "")
@@ -609,9 +644,9 @@ def _upload_gemini_file(raw_bytes, mime_type, display_name):
             break
 
     if state == "FAILED":
-        raise GeminiError(502, "فشل معالجة الملف المرفق على السيرفر. جرّب ملف تاني.")
+        raise GeminiError(502, "تعذّر قراءة الملف المرفق. جرّب ملف تاني.")
     if state != "ACTIVE" or not file_uri:
-        raise GeminiError(504, "تجهيز الملف المرفق استغرق وقتًا طويلًا. جرّب تاني.")
+        raise GeminiError(504, "تعذّر تجهيز الملف المرفق.")
     return {"fileData": {"mimeType": mime_type, "fileUri": file_uri}}
 
 
@@ -624,12 +659,8 @@ def _http_detail(e):
 
 def _error_for(code):
     if code == 429:
-        return GeminiError(429, "الضغط على المساعد عالي دلوقتي. جرّب بعد دقيقة. (429)")
-    if code in (400, 401, 403):
-        return GeminiError(502, "في مشكلة في إعداد المفتاح أو الطلب على السيرفر. (%d)" % code)
-    if code == 404:
-        return GeminiError(502, "اسم الموديل غير متاح حاليًا. (404)")
-    return GeminiError(502, "حصلت مشكلة مؤقتة في الاتصال بالمساعد. جرّب تاني. (%d)" % code)
+        return GeminiError(503, "الخدمة مشغولة حاليًا.")
+    return GeminiError(502, "تعذّر إتمام الطلب حاليًا.")
 
 
 def _media_error(model, code, detail):
@@ -644,7 +675,7 @@ def _media_error(model, code, detail):
     return GeminiError(400, "المساعد ماقدرش يقرأ الصورة أو ملف الـ PDF ده. تأكد إن الملف سليم ومدعوم.")
 
 
-def _extract_grounding(candidate):
+def _extract_grounding(candidate, limit=8):
     meta = candidate.get("groundingMetadata") or {}
     sources, seen = [], set()
     for chunk in meta.get("groundingChunks") or []:
@@ -653,7 +684,7 @@ def _extract_grounding(candidate):
         if isinstance(uri, str) and uri.startswith(("https://", "http://")) and uri not in seen:
             seen.add(uri)
             sources.append({"title": str(web.get("title") or uri)[:120], "uri": uri})
-        if len(sources) >= 8:
+        if len(sources) >= limit:
             break
     html = (meta.get("searchEntryPoint") or {}).get("renderedContent")
     return sources, (html[:30000] if isinstance(html, str) else "")
@@ -688,7 +719,7 @@ def _run_step1_search_check(contents, has_media):
             continue
         except Exception as e:
             print("[gemini-s1] model=%s error: %r" % (model, e), file=sys.stderr)
-            last_error = GeminiError(504, "المساعد اتأخر في الرد. جرّب تاني.")
+            last_error = GeminiError(504, "تعذّر إتمام الطلب حاليًا.")
             continue
 
         candidates = data.get("candidates") or []
@@ -702,19 +733,22 @@ def _run_step1_search_check(contents, has_media):
             last_error = (
                 GeminiError(400, "الموديل الاحتياطي ماقدرش يقرأ الصورة أو ملف الـ PDF ده. جرّب ملف تاني أو سؤال نصي.")
                 if (has_media and model == FALLBACK_MODEL)
-                else GeminiError(502, "ماقدرتش أكوّن رد على السؤال ده. جرّب تعيد صياغته.")
+                else GeminiError(502, "تعذّر تكوين رد حاليًا.")
             )
             continue
         return False, {"text": text, "sources": [], "search_html": "", "searched": False}
-    raise last_error or GeminiError(502, "المساعد غير متاح حاليًا.")
+    raise last_error or GeminiError(502, "الخدمة غير متاحة حاليًا.")
 
 
-def ask_gemini(contents, use_search, has_media=False):
+def ask_gemini(contents, use_search, has_media=False, deep=False):
     if not API_KEY:
-        raise GeminiError(503, "المساعد غير مفعّل بعد: مفتاح Gemini غير مضاف على السيرفر.")
+        print("[gemini] missing GEMINI_API_KEY", file=sys.stderr)
+        raise GeminiError(503, "الخدمة غير متاحة حاليًا.")
 
     run_search = False
-    if use_search:
+    if deep:
+        run_search = True
+    elif use_search:
         called_search, direct_out = _run_step1_search_check(contents, has_media)
         if not called_search:
             return direct_out
@@ -722,7 +756,9 @@ def ask_gemini(contents, use_search, has_media=False):
 
     models = _unique_models(([SEARCH_MODEL] if run_search else []) + [MODEL, FALLBACK_MODEL])
     attempts = [(m, run_search) for m in models]
-    timeout = 60 if has_media else 30
+    timeout = 90 if deep else (60 if has_media else 30)
+    sys_prompt = (SYSTEM_PROMPT + "\n\n" + _DEEP_SEARCH_PROMPT) if deep else SYSTEM_PROMPT
+    gen_cfg = {"temperature": 0.2 if deep else 0.6, "maxOutputTokens": 16384 if deep else 8192}
     dropped_search = False
     last_error = None
     i = 0
@@ -730,9 +766,9 @@ def ask_gemini(contents, use_search, has_media=False):
         model, with_search = attempts[i]
         i += 1
         body = {
-            "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+            "system_instruction": {"parts": [{"text": sys_prompt}]},
             "contents": contents,
-            "generationConfig": {"temperature": 0.6, "maxOutputTokens": 8192},
+            "generationConfig": gen_cfg,
         }
         if with_search:
             body["tools"] = [{"google_search": {}}]
@@ -750,7 +786,7 @@ def ask_gemini(contents, use_search, has_media=False):
             continue
         except Exception as e:  # timeouts, DNS, ...
             print("[gemini] model=%s error: %r" % (model, e), file=sys.stderr)
-            last_error = GeminiError(504, "المساعد اتأخر في الرد. جرّب تاني.")
+            last_error = GeminiError(504, "تعذّر إتمام الطلب حاليًا.")
             continue
         candidates = data.get("candidates") or []
         cand = candidates[0] if candidates else {}
@@ -761,12 +797,12 @@ def ask_gemini(contents, use_search, has_media=False):
             last_error = (
                 GeminiError(400, "الموديل الاحتياطي ماقدرش يقرأ الصورة أو ملف الـ PDF ده. جرّب ملف تاني أو سؤال نصي.")
                 if (has_media and model == FALLBACK_MODEL)
-                else GeminiError(502, "ماقدرتش أكوّن رد على السؤال ده. جرّب تعيد صياغته.")
+                else GeminiError(502, "تعذّر تكوين رد حاليًا.")
             )
             continue
-        sources, search_html = _extract_grounding(cand) if with_search else ([], "")
+        sources, search_html = _extract_grounding(cand, 12 if deep else 8) if with_search else ([], "")
         return {"text": text, "sources": sources, "search_html": search_html, "searched": bool(with_search)}
-    raise last_error or GeminiError(502, "المساعد غير متاح حاليًا.")
+    raise last_error or GeminiError(502, "الخدمة غير متاحة حاليًا.")
 
 
 def build_contents(message, history, attachment=None):
@@ -828,9 +864,10 @@ PAGE = r"""<!DOCTYPE html>
 <html lang="ar" dir="rtl" data-theme="dark">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>Solo Leveling</title>
 <meta name="description" content="Solo Leveling - مساعد ذكي للوظائف والمهارات والبرمجة والحياة اليومية">
+<meta name="color-scheme" content="dark light" id="colorscheme">
 <meta name="theme-color" content="#151515" id="themecolor">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/favicon.ico" sizes="16x16 32x32">
@@ -839,10 +876,8 @@ PAGE = r"""<!DOCTYPE html>
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Solo Leveling">
-<meta name="apple-mobile-web-app-status-bar-style" content="black">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" id="iosbar">
+<script>try{var _t=localStorage.getItem('theme');if(_t==='light'||_t==='dark'){var _r=document.documentElement;_r.setAttribute('data-theme',_t);if(_t==='light'){_r.style.backgroundColor='#F6F5F0';var _tc=document.getElementById('themecolor');if(_tc)_tc.setAttribute('content','#F6F5F0');var _ib=document.getElementById('iosbar');if(_ib)_ib.setAttribute('content','default');}}}catch(e){}</script>
 <style>
 :root{
   --bg:#151515;
@@ -862,9 +897,6 @@ PAGE = r"""<!DOCTYPE html>
   --err-bg:#2E2414;
   --err-line:#7A5A22;
   --err-text:#F5D89A;
-  --warn-bg:rgba(217,107,107,.12);
-  --warn-border:rgba(217,107,107,.28);
-  --warn-text:#F0A3A3;
   --link:#6ED4AA;
   color-scheme:dark;
 }
@@ -886,35 +918,49 @@ PAGE = r"""<!DOCTYPE html>
   --err-bg:#FFF6E5;
   --err-line:#D49A2A;
   --err-text:#6E4400;
-  --warn-bg:rgba(180,58,58,.08);
-  --warn-border:rgba(180,58,58,.24);
-  --warn-text:#A13232;
   --link:#116B47;
   color-scheme:light;
 }
-*{box-sizing:border-box;margin:0;padding:0;scrollbar-width:thin;scrollbar-color:var(--border) transparent}
+*{box-sizing:border-box;margin:0;padding:0;scrollbar-width:thin;scrollbar-color:var(--border) transparent;-webkit-tap-highlight-color:transparent}
+::-webkit-scrollbar{width:6px;height:6px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:var(--border);border-radius:999px}
+::-webkit-scrollbar-thumb:hover{background:var(--ring)}
 [hidden]{display:none!important}
 button,textarea,input{font-family:inherit}
-html,body{height:100%;height:100dvh;overflow:hidden;background:var(--bg);color:var(--text)}
+input,textarea,select{font-size:16px}
+html,body{
+  width:100%;
+  height:100vh;
+  height:100dvh;
+  overflow:hidden;
+  overscroll-behavior:none;
+  background:#151515;
+  background:var(--bg);
+  color:var(--text);
+  -webkit-text-size-adjust:100%;
+  text-size-adjust:100%;
+}
 body{
-  font-family:'IBM Plex Sans Arabic','Segoe UI',Tahoma,Arial,sans-serif;
+  font-family:'Segoe UI',Tahoma,Arial,system-ui,-apple-system,sans-serif;
   font-size:16px;
-  line-height:1.85;
+  line-height:1.8;
   -webkit-font-smoothing:antialiased;
 }
-button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
+button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible,summary:focus-visible,[tabindex]:focus-visible{
   outline:2px solid var(--text);
   outline-offset:2px;
 }
 
 .shell{
+  position:fixed;
+  inset:0;
   display:flex;
   width:100%;
-  height:100%;
+  height:100vh;
   height:100dvh;
-  padding-top:env(safe-area-inset-top);
-  padding-bottom:env(safe-area-inset-bottom);
   background:var(--bg);
+  overflow:hidden;
 }
 
 /* ---------- Side drawer / persistent panel ---------- */
@@ -937,10 +983,18 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
   flex-direction:column;
   padding-top:env(safe-area-inset-top);
   padding-bottom:env(safe-area-inset-bottom);
+  padding-inline-start:env(safe-area-inset-right);
   transform:translateX(105%);
-  transition:transform .22s ease;
+  visibility:hidden;
+  pointer-events:none;
+  transition:transform .22s ease,visibility 0s linear .22s;
 }
-.drawer.open{transform:translateX(0)}
+.drawer.open{
+  transform:translateX(0);
+  visibility:visible;
+  pointer-events:auto;
+  transition:transform .22s ease,visibility 0s linear 0s;
+}
 .drawer-top{
   height:56px;
   display:flex;
@@ -954,6 +1008,8 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
   flex:1;
   min-height:0;
   overflow-y:auto;
+  overscroll-behavior:contain;
+  -webkit-overflow-scrolling:touch;
   padding:6px 10px 12px;
   display:flex;
   flex-direction:column;
@@ -1071,12 +1127,12 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
   background:var(--bg);
 }
 .hdr{
-  height:56px;
+  min-height:calc(56px + env(safe-area-inset-top));
   flex-shrink:0;
   display:grid;
   grid-template-columns:44px 1fr 44px;
   align-items:center;
-  padding:0 8px;
+  padding:env(safe-area-inset-top) max(8px,env(safe-area-inset-right)) 0 max(8px,env(safe-area-inset-left));
 }
 #menu-btn{grid-column:1;justify-self:start}
 .hdr-title{
@@ -1117,14 +1173,19 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
 }
 .msgs{
   width:100%;
+  max-width:100%;
   flex:1;
   min-height:0;
   overflow-y:auto;
-  padding:12px 20px 18px;
+  overflow-x:hidden;
+  overscroll-behavior:contain;
+  -webkit-overflow-scrolling:touch;
+  padding:12px max(20px,env(safe-area-inset-right)) 18px max(20px,env(safe-area-inset-left));
   display:flex;
   flex-direction:column;
   gap:24px;
 }
+.msgs>*{min-width:0;max-width:100%}
 .empty-state{
   margin:auto 0;
   width:100%;
@@ -1159,6 +1220,7 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
   line-height:1.5;
   color:var(--text);
   text-align:start;
+  overflow-wrap:anywhere;
   cursor:pointer;
   transition:border-color .15s,background .15s;
 }
@@ -1215,9 +1277,10 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
 }
 .msg-bot{
   width:100%;
+  min-width:0;
   color:var(--text);
   font-size:16px;
-  line-height:1.85;
+  line-height:1.8;
   word-wrap:break-word;
   overflow-wrap:anywhere;
 }
@@ -1225,9 +1288,10 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
 .msg-bot p:last-child{margin-bottom:0}
 .msg-bot ul,.msg-bot ol{margin:6px 0 12px;padding-inline-start:22px}
 .msg-bot li{margin:4px 0}
+.msg-bot table{display:block;max-width:100%;overflow-x:auto;border-collapse:collapse;margin:10px 0}
 .h1,.h2,.h3{font-weight:600;margin:12px 0 6px;line-height:1.5}
 .h1{font-size:19px}.h2{font-size:17.5px}.h3{font-size:16.5px}
-.msg-bot a{color:var(--link);text-underline-offset:3px}
+.msg-bot a{color:var(--link);text-underline-offset:3px;word-break:break-word}
 .ic{
   direction:ltr;
   unicode-bidi:isolate;
@@ -1239,6 +1303,7 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
 }
 .code{
   margin:10px 0;
+  max-width:100%;
   border:1px solid var(--border);
   border-radius:12px;
   overflow:hidden;
@@ -1277,29 +1342,61 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
 }
 
 .src{
-  display:flex;
-  flex-wrap:wrap;
-  gap:6px;
   margin-top:10px;
-  align-items:center;
 }
-.src-l{font-size:12px;color:var(--muted)}
-.src a{
-  font-size:12px;
-  color:var(--muted);
+.src summary{
+  list-style:none;
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  min-height:44px;
   padding:0 12px;
   border:1px solid var(--border);
   border-radius:14px;
-  max-width:220px;
-  overflow:hidden;
-  text-overflow:ellipsis;
-  white-space:nowrap;
+  font-size:13px;
+  color:var(--muted);
+  cursor:pointer;
+  user-select:none;
+  transition:color .15s,border-color .15s,background .15s;
+}
+.src summary::-webkit-details-marker{display:none}
+.src summary:hover{color:var(--text);border-color:var(--ring);background:var(--hover-bg)}
+.src summary svg{transition:transform .18s ease}
+.src[open] summary svg{transform:rotate(180deg)}
+.src-list{
+  display:flex;
+  flex-wrap:wrap;
+  gap:8px;
+  margin-top:8px;
+}
+.src-list a{
+  font-size:12.5px;
+  color:var(--muted);
+  padding:6px 12px;
+  border:1px solid var(--border);
+  border-radius:14px;
+  max-width:100%;
   text-decoration:none;
   min-height:44px;
   display:inline-flex;
   align-items:center;
+  gap:8px;
+  transition:color .15s,border-color .15s,background .15s;
 }
-.src a:hover{color:var(--text);border-color:var(--ring)}
+.src-list a:hover{color:var(--text);border-color:var(--ring);background:var(--hover-bg)}
+.src-t{
+  color:var(--text);
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+  max-width:min(260px,54vw);
+  min-width:0;
+}
+.src-d{
+  font-size:11.5px;
+  color:var(--muted);
+  flex-shrink:0;
+}
 .sugg{
   width:100%;
   height:48px;
@@ -1337,56 +1434,57 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
 .act-icon[aria-pressed=true]{color:var(--text);background:var(--active-bg)}
 .act-icon svg{width:20px;height:20px;display:block}
 
-.msg-err{
-  background:var(--err-bg);
-  border:1px solid var(--err-line);
-  color:var(--err-text);
-  border-radius:14px;
-  padding:10px 14px;
-  font-size:14.5px;
+.typing-slot{
   display:flex;
   align-items:center;
-  justify-content:space-between;
-  gap:10px;
-  flex-wrap:wrap;
+  min-height:29.6px;
+  padding:0;
+  border-radius:0;
 }
-.err-retry{
-  min-height:44px;
-  padding:0 14px;
-  border-radius:10px;
-  border:1px solid var(--err-line);
-  background:transparent;
-  color:var(--err-text);
-  font-size:13.5px;
-  cursor:pointer;
-}
-.err-retry:hover{background:var(--hover-bg)}
-
-.wait-line{
-  color:var(--muted);
-  font-size:14.5px;
-  display:flex;
+.dots{
+  display:inline-flex;
   align-items:center;
-  gap:8px;
+  gap:6px;
+  height:16px;
 }
 .dots span{
-  display:inline-block;
-  width:7px;
-  height:7px;
-  margin:0 2px;
+  display:block;
+  width:7.5px;
+  height:7.5px;
   border-radius:50%;
   background:var(--muted);
-  animation:bl 1.2s infinite ease-in-out;
+  opacity:.35;
+  transform:translateY(0);
+  animation:dot-wave 1.2s infinite ease-in-out;
+  will-change:transform,opacity;
 }
-.dots span:nth-child(2){animation-delay:.2s}
-.dots span:nth-child(3){animation-delay:.4s}
-@keyframes bl{0%,80%,100%{opacity:.25}40%{opacity:1}}
+.dots span:nth-child(2){animation-delay:.18s}
+.dots span:nth-child(3){animation-delay:.36s}
+@keyframes dot-wave{
+  0%,60%,100%{opacity:.35;transform:translateY(0)}
+  30%{opacity:1;transform:translateY(-4px)}
+}
+@keyframes dot-pulse-slow{
+  0%,100%{opacity:.3}
+  50%{opacity:.85}
+}
 @keyframes fu{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+.retry-row{
+  display:flex;
+  align-items:center;
+  min-height:44px;
+}
+.retry-icon-btn{
+  margin-inline-start:-10px;
+}
+.rate-msg{
+  color:var(--text);
+}
 
 /* ---------- Input box & attachment menu ---------- */
 .composer-wrap{
   width:100%;
-  padding:4px 16px 16px;
+  padding:4px max(16px,env(safe-area-inset-right)) calc(14px + env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));
   position:relative;
   flex-shrink:0;
 }
@@ -1448,9 +1546,9 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
 .plus-menu{
   position:absolute;
   bottom:calc(100% + 4px);
-  inset-inline-end:16px;
+  inset-inline-end:max(16px,env(safe-area-inset-left));
   z-index:30;
-  width:min(304px,calc(100vw - 32px));
+  width:min(210px,calc(100vw - 32px));
   max-width:calc(100% - 32px);
   background:var(--menu-bg);
   border:1px solid var(--border);
@@ -1477,25 +1575,6 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
   text-align:start;
 }
 .plus-opt:hover{background:var(--hover-bg)}
-.plus-note{
-  display:flex;
-  align-items:flex-start;
-  gap:8px;
-  padding:8px 10px;
-  margin-top:4px;
-  font-size:13.5px;
-  font-weight:500;
-  line-height:1.5;
-  color:var(--warn-text);
-  background:var(--warn-bg);
-  border:1px solid var(--warn-border);
-  border-radius:12px;
-}
-.plus-note-ico{
-  flex-shrink:0;
-  font-size:15px;
-  line-height:1.35;
-}
 
 .composer{
   background:var(--input-bg);
@@ -1526,6 +1605,35 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
   display:flex;
   align-items:center;
   justify-content:space-between;
+  gap:8px;
+}
+.bar-end{
+  display:flex;
+  align-items:center;
+  gap:8px;
+}
+.deep-btn{
+  min-height:44px;
+  height:44px;
+  padding:0 13px;
+  border-radius:999px;
+  border:1px solid var(--ring);
+  background:transparent;
+  color:var(--muted);
+  font-size:13.5px;
+  font-weight:500;
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  white-space:nowrap;
+  cursor:pointer;
+  transition:background .15s,border-color .15s,color .15s;
+}
+.deep-btn:hover{color:var(--text);background:var(--hover-bg)}
+.deep-btn[aria-pressed=true]{
+  background:var(--accent);
+  border-color:var(--accent);
+  color:#FFFFFF;
 }
 .send-btn{
   width:44px;
@@ -1542,7 +1650,7 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
   cursor:pointer;
   transition:opacity .15s;
 }
-.send-btn:disabled,.plus-btn:disabled,textarea:disabled{opacity:.5;cursor:not-allowed}
+.send-btn:disabled,.plus-btn:disabled,.deep-btn:disabled,textarea:disabled{opacity:.5;cursor:not-allowed}
 .plus-btn{
   width:44px;
   height:44px;
@@ -1569,7 +1677,7 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
   display:flex;
   align-items:center;
   justify-content:center;
-  padding:16px;
+  padding:max(16px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) max(16px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));
   background:rgba(0,0,0,.6);
 }
 .modal-box{
@@ -1587,26 +1695,74 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
 .modal-box li{margin:6px 0}
 
 /* ---------- Responsive breakpoints ---------- */
-@media(min-width:769px){
-  .msgs,.composer-wrap{
-    max-width:760px;
-    margin-inline:auto;
+@media(max-width:359px){
+  .msgs{padding-inline:max(14px,env(safe-area-inset-left))}
+  .composer-wrap{padding-inline:12px}
+  .composer{padding:10px 12px 8px}
+  .deep-btn{padding:0 10px;font-size:13px}
+}
+@media(min-width:768px){
+  .msgs{
+    padding:20px max(24px,calc((100% - 780px)/2)) 24px;
+    gap:26px;
   }
+  .msg-user-wrap{max-width:min(600px,82%)}
+  .composer-wrap{
+    max-width:828px;
+    margin-inline:auto;
+    padding:6px 24px calc(18px + env(safe-area-inset-bottom));
+  }
+  .plus-menu{inset-inline-end:24px}
+  .empty-greet{font-size:20px}
 }
 @media(min-width:1024px){
   .backdrop{display:none!important}
   .drawer{
     position:static;
     transform:none;
+    visibility:visible;
+    pointer-events:auto;
     width:280px;
     flex-shrink:0;
     padding-top:0;
     padding-bottom:0;
+    padding-inline-start:0;
+    transition:none;
   }
   #drawer-close,#menu-btn{display:none}
 }
+@media(min-width:1100px){
+  .chips{
+    display:grid;
+    grid-template-columns:repeat(3,minmax(0,1fr));
+    max-width:100%;
+    gap:12px;
+  }
+  .chip{
+    height:100%;
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    text-align:center;
+    padding:16px 14px;
+  }
+}
+@media(min-width:1280px){
+  .empty-greet{font-size:22px}
+  .msg-bot,.msg-user{font-size:16.5px}
+  .msgs{gap:28px;padding-top:26px;padding-bottom:26px}
+  .composer-wrap{padding-bottom:22px}
+}
+@media(display-mode:standalone){
+  .hdr{padding-top:max(4px,env(safe-area-inset-top))}
+}
 @media(prefers-reduced-motion:reduce){
   *{animation:none!important;transition:none!important}
+  .dots span{
+    transform:none!important;
+    animation:dot-pulse-slow 3.2s infinite ease-in-out!important;
+  }
+  .dots span:nth-child(2),.dots span:nth-child(3){animation-delay:0s!important}
 }
 </style>
 </head>
@@ -1670,7 +1826,6 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
             <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
             <span>رفع ملف</span>
           </button>
-          <div class="plus-note"><span class="plus-note-ico" aria-hidden="true">&#x26A0;&#xFE0E;</span><span>لا ترفع بيانات حساسة أو شخصية (زي بيانات الموظفين الحقيقية)</span></div>
         </div>
 
         <input type="file" id="pick-img" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
@@ -1682,9 +1837,15 @@ button:focus-visible,textarea:focus-visible,a:focus-visible,input:focus-visible{
             <button class="send-btn" id="btn" type="submit" aria-label="إرسال">
               <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
             </button>
-            <button class="plus-btn" id="plus-btn" type="button" aria-label="إضافة مرفق" aria-expanded="false" aria-haspopup="menu">
-              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
-            </button>
+            <div class="bar-end">
+              <button class="deep-btn" id="deep-btn" type="button" aria-pressed="false" aria-label="بحث معمّق">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18"/></svg>
+                <span>بحث معمّق</span>
+              </button>
+              <button class="plus-btn" id="plus-btn" type="button" aria-label="إضافة مرفق" aria-expanded="false" aria-haspopup="menu">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+              </button>
+            </div>
           </div>
         </form>
       </div>
@@ -1710,6 +1871,7 @@ var msgsEl=$('msgs'),inp=$('inp'),sendBtn=$('btn'),form=$('form'),
     drawerClose=$('drawer-close'),convList=$('conv-list'),
     plusBtn=$('plus-btn'),plusMenu=$('plus-menu'),optImage=$('opt-image'),
     optFile=$('opt-file'),pickImg=$('pick-img'),pickFile=$('pick-file'),
+    deepBtn=$('deep-btn'),
     attachRow=$('attach-row'),attachThumb=$('attach-thumb'),attachNameEl=$('attach-name'),
     attachRm=$('attach-rm'),attachErr=$('attach-err');
 
@@ -1722,8 +1884,17 @@ var ALLOWED_IMG=/^image\/(png|jpeg|webp|gif)$/;
 var MAX_UPLOAD_BYTES=38*1024*1024;
 var MAX_HIST=10;
 
-var items=[],busy=false,pendingAtt=null,thumbUrl=null;
+var NORMAL_BUDGET_MS=90000,DEEP_BUDGET_MS=150000;
+var RETRY_BACKOFF=[2000,4000,6000,8000];
+var MIN_DOTS_MS=400;
+var RATE_LIMIT_TEXT='الرسايل كترت شوية، استنى دقيقة وجرّب تاني.';
+var items=[],busy=false,deepMode=false,pendingAtt=null,thumbUrl=null;
+function setDeepMode(v){deepMode=Boolean(v);deepBtn.setAttribute('aria-pressed',String(deepMode))}
 var conversations=[],activeId=null,pendingDelId=null;
+var activeRequestCleanup=null,pendingOnlineCleanup=null;
+function makeReqId(){return 'r_'+Date.now()+'_'+Math.random().toString(36).slice(2,9)}
+function clearPendingOnline(){if(pendingOnlineCleanup){pendingOnlineCleanup();pendingOnlineCleanup=null}}
+function cancelActiveRequest(){if(activeRequestCleanup){activeRequestCleanup();activeRequestCleanup=null}}
 
 function el(tag,cls,text){
   var e=document.createElement(tag);
@@ -1756,13 +1927,18 @@ function removeEl(n){if(n&&n.parentNode){n.parentNode.removeChild(n)}}
 /* ---------- Theme ---------- */
 function savedTheme(){try{return localStorage.getItem('theme')}catch(e){return null}}
 function setTheme(t){
+  var bg=t==='dark'?'#151515':'#F6F5F0';
   document.documentElement.setAttribute('data-theme',t);
+  document.documentElement.style.backgroundColor=bg;
+  if(document.body){document.body.style.backgroundColor=bg}
   themeBtn.textContent='';
   themeBtn.appendChild(svgIcon(t==='dark'
     ?['M12 3v2m0 14v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M3 12h2m14 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41','M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10z']
     :['M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z'],20));
   themeBtn.appendChild(el('span',null,t==='dark'?'الوضع الفاتح':'الوضع الليلي'));
-  var tc=$('themecolor');if(tc){tc.setAttribute('content',t==='dark'?'#151515':'#F6F5F0')}
+  var tc=$('themecolor');if(tc){tc.setAttribute('content',bg)}
+  var cs=$('colorscheme');if(cs){cs.setAttribute('content',t)}
+  var ib=$('iosbar');if(ib){ib.setAttribute('content',t==='dark'?'black-translucent':'default')}
   try{localStorage.setItem('theme',t)}catch(e){}
 }
 setTheme(savedTheme()==='light'?'light':'dark');
@@ -1879,24 +2055,46 @@ function saveActiveConversation(){
 }
 
 /* ---------- Drawer ---------- */
+var overlayPushed=false;
+function anyOverlayOpen(){
+  return !plusMenu.hidden || !instModal.hidden || (!isDesktop() && drawer.classList.contains('open'));
+}
+function syncOverlayHistory(opening){
+  if(inFrame){return}
+  if(opening){
+    if(!overlayPushed){
+      try{history.pushState({soloOverlay:true},'');overlayPushed=true}catch(e){}
+    }
+  }else if(overlayPushed && !anyOverlayOpen()){
+    overlayPushed=false;
+    try{if(history.state&&history.state.soloOverlay){history.back()}}catch(e){}
+  }
+}
 function isDesktop(){return window.matchMedia&&window.matchMedia('(min-width: 1024px)').matches}
 function openDrawer(){
   if(isDesktop()){return}
   drawer.classList.add('open');
   backdrop.hidden=false;
   menuBtn.setAttribute('aria-expanded','true');
+  syncOverlayHistory(true);
   drawerClose.focus();
 }
-function closeDrawer(){
+function closeDrawer(fromPop){
+  var wasOpen=drawer.classList.contains('open');
   drawer.classList.remove('open');
   backdrop.hidden=true;
   menuBtn.setAttribute('aria-expanded','false');
   pendingDelId=null;
   renderDrawer();
+  if(wasOpen&&!fromPop){syncOverlayHistory(false)}
 }
 menuBtn.addEventListener('click',openDrawer);
-drawerClose.addEventListener('click',closeDrawer);
-backdrop.addEventListener('click',closeDrawer);
+drawerClose.addEventListener('click',function(){closeDrawer(false)});
+backdrop.addEventListener('click',function(){closeDrawer(false)});
+if(window.matchMedia){
+  var _mqDesk=window.matchMedia('(min-width: 1024px)');
+  if(_mqDesk.addEventListener){_mqDesk.addEventListener('change',function(e){if(e.matches){closeDrawer(false)}})}
+}
 
 function renderDrawer(){
   convList.textContent='';
@@ -1951,6 +2149,8 @@ function deleteConversation(id){
 
 function loadConversation(id){
   if(busy){return}
+  clearPendingOnline();
+  setDeepMode(false);
   var conv=null;
   for(var k=0;k<conversations.length;k++){
     if(conversations[k].id===id){conv=conversations[k];break}
@@ -2072,11 +2272,12 @@ function renderMd(root,text){
 /* ---------- Messages ---------- */
 function clearErr(it){removeEl(it.errEl);it.errEl=null}
 function truncate(i){
+  clearPendingOnline();
   for(var k=items.length-1;k>=i;k--){removeEl(items[k].el);removeEl(items[k].errEl)}
   items.length=i;
 }
 
-function addUser(text,attName,attType,liveFile,skipSave){
+function addUser(text,attName,attType,liveFile,skipSave,isDeep){
   var wrap=el('div','msg-user-wrap'),bubble=el('div','msg-user');
   if(attName){
     var tag=el('div','msg-att-tag');
@@ -2096,7 +2297,7 @@ function addUser(text,attName,attType,liveFile,skipSave){
   msgsEl.appendChild(wrap);
   var it={
     role:'user',text:text||'',attachmentName:attName||null,attachmentType:attType||null,
-    liveFile:liveFile||null,el:wrap,errEl:null
+    liveFile:liveFile||null,el:wrap,errEl:null,reqId:skipSave?null:makeReqId(),deep:Boolean(isDeep)
   };
   items.push(it);
   updateEmptyState();
@@ -2105,8 +2306,12 @@ function addUser(text,attName,attType,liveFile,skipSave){
   return it;
 }
 
-function addBot(res,skipSave){
-  var wrap=el('div','msg-bot-wrap');
+function addBot(res,skipSave,targetWrap){
+  var wrap=targetWrap||el('div','msg-bot-wrap');
+  if(targetWrap){
+    wrap.textContent='';
+    wrap.removeAttribute('aria-live');
+  }
   if(res.searched){
     var sn=el('div','searched-note');
     sn.appendChild(svgIcon(['M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z','M21 21l-4.35-4.35'],14));
@@ -2116,14 +2321,25 @@ function addBot(res,skipSave){
   var body=el('div','msg-bot');
   if(res.text){renderMd(body,res.text)}
   if(res.sources&&res.sources.length){
-    var s=el('div','src');s.appendChild(el('span','src-l','المصادر:'));
-    res.sources.forEach(function(x){
-      if(typeof x.uri==='string'&&/^https?:\/\//.test(x.uri)){
-        var a=el('a',null,x.title||x.uri);
-        a.href=x.uri;a.target='_blank';a.rel='noopener noreferrer';s.appendChild(a);
-      }
-    });
-    body.appendChild(s);
+    var validSrc=res.sources.filter(function(x){return x&&typeof x.uri==='string'&&/^https?:\/\//.test(x.uri)});
+    if(validSrc.length){
+      var s=document.createElement('details');s.className='src';
+      var sm=document.createElement('summary');
+      sm.appendChild(el('span',null,'المصادر'));
+      sm.appendChild(svgIcon(['M6 9l6 6 6-6'],15));
+      s.appendChild(sm);
+      var sl=el('div','src-list');
+      validSrc.forEach(function(x){
+        var dom='';try{dom=(new URL(x.uri)).hostname.replace(/^www\./,'')}catch(e){}
+        var title=(x.title||dom||x.uri);
+        var a=el('a');a.href=x.uri;a.target='_blank';a.rel='noopener noreferrer';
+        var tEl=el('span','src-t',title);tEl.dir='auto';a.appendChild(tEl);
+        if(dom){var dEl=el('span','src-d',dom);dEl.dir='ltr';a.appendChild(dEl)}
+        sl.appendChild(a);
+      });
+      s.appendChild(sl);
+      body.appendChild(s);
+    }
   }
   if(res.searchHtml){
     var f=document.createElement('iframe');
@@ -2182,7 +2398,7 @@ function addBot(res,skipSave){
 
   acts.appendChild(cp);acts.appendChild(up);acts.appendChild(dn);acts.appendChild(rt);
   wrap.appendChild(acts);
-  msgsEl.appendChild(wrap);
+  if(!targetWrap){msgsEl.appendChild(wrap)}
   items.push(it);
   scrollDown();
   if(!skipSave){saveActiveConversation()}
@@ -2190,16 +2406,18 @@ function addBot(res,skipSave){
 }
 
 function typing(){
-  var wrap=el('div','msg-bot-wrap'),line=el('div','wait-line'),d=el('span','dots');
+  var wrap=el('div','msg-bot-wrap'),slot=el('div','typing-slot'),d=el('span','dots');
+  wrap.setAttribute('aria-live','polite');
   for(var k=0;k<3;k++){d.appendChild(document.createElement('span'))}
-  line.appendChild(d);wrap.appendChild(line);msgsEl.appendChild(wrap);scrollDown();
-  return {row:wrap,line:line};
+  slot.appendChild(d);wrap.appendChild(slot);msgsEl.appendChild(wrap);scrollDown();
+  return {row:wrap,slot:slot};
 }
 
 function setBusy(v){
   busy=v;
   sendBtn.disabled=v;
   plusBtn.disabled=v;
+  deepBtn.disabled=v;
   inp.disabled=v;
   if(!v){inp.focus()}
 }
@@ -2222,56 +2440,204 @@ function buildHistory(upTo){
   return out.slice(-MAX_HIST);
 }
 
-function fail(it,msg){
-  clearErr(it);
-  var wrap=el('div','msg-bot-wrap'),box=el('div','msg-err'),rb=el('button','err-retry','إعادة المحاولة');
-  box.setAttribute('role','alert');
-  box.appendChild(el('span',null,msg));
+function showRetryOnly(it,wrap){
+  clearPendingOnline();
+  wrap.textContent='';
+  wrap.removeAttribute('aria-live');
+  var row=el('div','retry-row'),rb=el('button','act-icon retry-icon-btn');
   rb.type='button';
-  rb.addEventListener('click',function(){if(!busy){ask(items.indexOf(it))}});
-  box.appendChild(rb);wrap.appendChild(box);msgsEl.appendChild(wrap);
-  it.errEl=wrap;scrollDown();setBusy(false);
+  rb.setAttribute('aria-label','إعادة المحاولة');
+  rb.appendChild(svgIcon(['M21 12a9 9 0 1 1-2.64-6.36','M21 3v6h-6'],20));
+  rb.addEventListener('click',function(){
+    var idx=items.indexOf(it);
+    if(!busy&&idx>=0){ask(idx)}
+  });
+  row.appendChild(rb);
+  wrap.appendChild(row);
+  it.errEl=wrap;
+  var onBack=function(){
+    clearPendingOnline();
+    var idx=items.indexOf(it);
+    if(!busy&&idx>=0&&it.errEl===wrap){ask(idx)}
+  };
+  window.addEventListener('online',onBack);
+  pendingOnlineCleanup=function(){window.removeEventListener('online',onBack)};
+  scrollDown();
+  setBusy(false);
+}
+
+function showInlineNotice(it,wrap,msg){
+  clearPendingOnline();
+  wrap.textContent='';
+  wrap.removeAttribute('aria-live');
+  var box=el('div','msg-bot rate-msg',msg);
+  box.setAttribute('role','alert');
+  wrap.appendChild(box);
+  it.errEl=wrap;
+  scrollDown();
+  setBusy(false);
 }
 
 function ask(i){
-  var it=items[i];clearErr(it);setBusy(true);
-  var w=typing(),t1=setTimeout(function(){w.line.textContent='السيرفر بيصحى أو الرد بياخد وقت، ثواني...'},8000);
-  var ctrl=new AbortController(),t2=setTimeout(function(){ctrl.abort()},120000);
-  var done=function(){clearTimeout(t1);clearTimeout(t2);removeEl(w.row)};
-  if(navigator.onLine===false){done();fail(it,'مفيش اتصال بالإنترنت. اتأكد من الشبكة وجرّب تاني.');return}
+  var it=items[i];
+  if(!it){setBusy(false);return}
+  if(!it.reqId){it.reqId=makeReqId()}
+  cancelActiveRequest();
+  clearPendingOnline();
+  clearErr(it);
+  setBusy(true);
 
-  var reqOpts={signal:ctrl.signal};
+  var w=typing();
+  var dotsStart=Date.now();
+  var budgetMs=it.deep?DEEP_BUDGET_MS:NORMAL_BUDGET_MS;
+  var cycleStart=dotsStart;
+  var settled=false,attempt=0;
+  var retryTimer=null,attemptTimer=null,minTimer=null,budgetTimer=null,fetchCtrl=null;
+
   var msgToSend=it.text||'';
   if(!it.liveFile&&it.attachmentName){
     var note='[المستخدم رفع ملف: '+it.attachmentName+']';
     msgToSend=msgToSend?(note+'\n'+msgToSend):note;
   }
   var hist=buildHistory(i);
-  if(it.liveFile){
-    var fd=new FormData();
-    fd.append('message',msgToSend);
-    fd.append('history',JSON.stringify(hist));
-    fd.append('file',it.liveFile,it.liveFile.name);
-    reqOpts.method='POST';
-    reqOpts.body=fd;
-  }else{
-    reqOpts.method='POST';
-    reqOpts.headers={'Content-Type':'application/json'};
-    reqOpts.body=JSON.stringify({message:msgToSend,history:hist});
+
+  function buildReqOpts(signal){
+    var opts={signal:signal,method:'POST'};
+    if(it.liveFile){
+      var fd=new FormData();
+      fd.append('message',msgToSend);
+      fd.append('history',JSON.stringify(hist));
+      fd.append('req_id',it.reqId);
+      if(it.deep){fd.append('deep','true')}
+      fd.append('file',it.liveFile,it.liveFile.name);
+      opts.body=fd;
+    }else{
+      opts.headers={'Content-Type':'application/json'};
+      opts.body=JSON.stringify({message:msgToSend,history:hist,req_id:it.reqId,deep:Boolean(it.deep)});
+    }
+    return opts;
   }
 
-  fetch('/chat',reqOpts)
-  .then(function(r){return r.json().catch(function(){return {error:'رد غير متوقع من السيرفر.'}})})
-  .then(function(j){
-    done();
-    if(j&&typeof j.reply==='string'){
-      addBot({text:j.reply,searched:Boolean(j.searched),sources:j.sources,searchHtml:j.search_html});
-      setBusy(false);
+  function clearTimers(){
+    if(retryTimer){clearTimeout(retryTimer);retryTimer=null}
+    if(attemptTimer){clearTimeout(attemptTimer);attemptTimer=null}
+    if(budgetTimer){clearTimeout(budgetTimer);budgetTimer=null}
+    if(fetchCtrl){try{fetchCtrl.abort()}catch(e){}fetchCtrl=null}
+  }
+  function onOnlineResume(){
+    if(settled){return}
+    if(retryTimer){clearTimeout(retryTimer);retryTimer=null}
+    if(fetchCtrl){try{fetchCtrl.abort()}catch(e){}fetchCtrl=null}
+    if(attemptTimer){clearTimeout(attemptTimer);attemptTimer=null}
+    attemptOnce();
+  }
+  window.addEventListener('online',onOnlineResume);
+
+  function teardown(){
+    clearTimers();
+    if(minTimer){clearTimeout(minTimer);minTimer=null}
+    window.removeEventListener('online',onOnlineResume);
+    if(activeRequestCleanup===cancelRun){activeRequestCleanup=null}
+  }
+  function cancelRun(){
+    if(settled){return}
+    settled=true;
+    teardown();
+  }
+  activeRequestCleanup=cancelRun;
+
+  function finishAfterMinDots(fn){
+    settled=true;
+    clearTimers();
+    window.removeEventListener('online',onOnlineResume);
+    var wait=Math.max(0,MIN_DOTS_MS-(Date.now()-dotsStart));
+    if(wait<=0){
+      if(activeRequestCleanup===cancelRun){activeRequestCleanup=null}
+      fn();
     }else{
-      fail(it,(j&&j.error)||'حصلت مشكلة. جرّب تاني.');
+      minTimer=setTimeout(function(){
+        minTimer=null;
+        if(activeRequestCleanup===cancelRun){activeRequestCleanup=null}
+        fn();
+      },wait);
     }
-  })
-  .catch(function(){done();fail(it,'تعذّر الاتصال بالمساعد. اتأكد من الإنترنت وجرّب تاني.')});
+  }
+
+  function expireBudget(){
+    if(settled){return}
+    settled=true;
+    teardown();
+    showRetryOnly(it,w.row);
+  }
+
+  budgetTimer=setTimeout(expireBudget,budgetMs);
+
+  function scheduleRetry(){
+    if(settled){return}
+    var remaining=budgetMs-(Date.now()-cycleStart);
+    if(remaining<=50){return}
+    var delay=RETRY_BACKOFF[Math.min(attempt,RETRY_BACKOFF.length-1)];
+    attempt++;
+    if(delay>=remaining){return}
+    retryTimer=setTimeout(function(){
+      retryTimer=null;
+      attemptOnce();
+    },delay);
+  }
+
+  function attemptOnce(){
+    if(settled){return}
+    var remaining=budgetMs-(Date.now()-cycleStart);
+    if(remaining<=50){expireBudget();return}
+    if(navigator.onLine===false){scheduleRetry();return}
+
+    var ctrl=new AbortController();
+    fetchCtrl=ctrl;
+    var cap=Math.min(30000,remaining);
+    attemptTimer=setTimeout(function(){
+      attemptTimer=null;
+      if(fetchCtrl===ctrl){try{ctrl.abort()}catch(e){}}
+    },cap);
+
+    fetch('/chat',buildReqOpts(ctrl.signal))
+    .then(function(r){
+      return r.text().then(function(txt){
+        var j=null;
+        try{j=JSON.parse(txt)}catch(e){}
+        return {status:r.status,ok:r.ok,data:j};
+      });
+    })
+    .then(function(res){
+      if(attemptTimer){clearTimeout(attemptTimer);attemptTimer=null}
+      if(fetchCtrl===ctrl){fetchCtrl=null}
+      if(settled){return}
+      var j=res.data;
+      if(res.ok&&j&&typeof j.reply==='string'){
+        finishAfterMinDots(function(){
+          addBot({text:j.reply,searched:Boolean(j.searched),sources:j.sources,searchHtml:j.search_html},false,w.row);
+          setBusy(false);
+        });
+        return;
+      }
+      if(res.status===429||(j&&j.rate_limited)){
+        finishAfterMinDots(function(){showInlineNotice(it,w.row,RATE_LIMIT_TEXT)});
+        return;
+      }
+      if((res.status===400||res.status===413)&&j&&typeof j.error==='string'&&j.error){
+        finishAfterMinDots(function(){showInlineNotice(it,w.row,j.error)});
+        return;
+      }
+      scheduleRetry();
+    })
+    .catch(function(){
+      if(attemptTimer){clearTimeout(attemptTimer);attemptTimer=null}
+      if(fetchCtrl===ctrl){fetchCtrl=null}
+      if(settled){return}
+      scheduleRetry();
+    });
+  }
+
+  attemptOnce();
 }
 
 function send(text){
@@ -2281,10 +2647,11 @@ function send(text){
   showAttachErr('');
   closePlusMenu();
   if(items.length&&items[items.length-1].role==='user'){clearErr(items[items.length-1])}
-  var att=pendingAtt;
+  var att=pendingAtt,isDeep=deepMode;
+  setDeepMode(false);
   clearAttachment();
   inp.value='';autosize();
-  addUser(text,att?att.name:null,att?att.kind:null,att?att.file:null);
+  addUser(text,att?att.name:null,att?att.kind:null,att?att.file:null,false,isDeep);
   ask(items.length-1);
 }
 
@@ -2292,11 +2659,14 @@ function retryReply(i){
   if(busy||i<1){return}
   truncate(i);
   saveActiveConversation();
+  if(items[i-1]){items[i-1].reqId=makeReqId()}
   ask(i-1);
 }
 
 function startNewChat(){
   if(busy){return}
+  clearPendingOnline();
+  setDeepMode(false);
   activeId=null;
   items=[];
   clearAttachment();
@@ -2310,14 +2680,18 @@ function startNewChat(){
 }
 
 /* ---------- Plus menu & Attachments ---------- */
-function closePlusMenu(){
+function closePlusMenu(fromPop){
+  var wasOpen=!plusMenu.hidden;
   plusMenu.hidden=true;
   plusBtn.setAttribute('aria-expanded','false');
+  if(wasOpen&&!fromPop){syncOverlayHistory(false)}
 }
 function togglePlusMenu(){
   var open=plusMenu.hidden;
   plusMenu.hidden=!open;
   plusBtn.setAttribute('aria-expanded',String(open));
+  if(open){syncOverlayHistory(true)}
+  else{syncOverlayHistory(false)}
 }
 function showAttachErr(msg){
   if(msg){attachErr.textContent=msg;attachErr.hidden=false}
@@ -2370,6 +2744,7 @@ function setAttachment(file,kind){
   inp.focus();
 }
 
+deepBtn.addEventListener('click',function(){if(!busy){setDeepMode(!deepMode)}});
 plusBtn.addEventListener('click',function(e){e.stopPropagation();if(!busy){togglePlusMenu()}});
 optImage.addEventListener('click',function(){closePlusMenu();pickImg.click()});
 optFile.addEventListener('click',function(){closePlusMenu();pickFile.click()});
@@ -2402,12 +2777,18 @@ function installSteps(){
   return {where:'على الكمبيوتر (Chrome أو Edge):',steps:['دوس على أيقونة التثبيت في آخر شريط العنوان.','أو من قايمة ⋮ اختار «تثبيت Solo Leveling».','أكّد، وهيفتح كتطبيق مستقل.']}
 }
 function openInstall(){
-  closeDrawer();
+  closeDrawer(true);
   var s=installSteps();instWhere.textContent=s.where;instBody.textContent='';
   s.steps.forEach(function(t){instBody.appendChild(el('li',null,t))});
-  lastFocus=document.activeElement;instModal.hidden=false;instClose.focus();
+  lastFocus=document.activeElement;instModal.hidden=false;syncOverlayHistory(true);instClose.focus();
 }
-function closeInstall(){if(!instModal.hidden){instModal.hidden=true;if(lastFocus&&lastFocus.focus){lastFocus.focus()}}}
+function closeInstall(fromPop){
+  if(!instModal.hidden){
+    instModal.hidden=true;
+    if(!fromPop){syncOverlayHistory(false)}
+    if(lastFocus&&lastFocus.focus){lastFocus.focus()}
+  }
+}
 window.addEventListener('beforeinstallprompt',function(e){e.preventDefault();deferredPrompt=e;showInstall()});
 window.addEventListener('appinstalled',function(){deferredPrompt=null;installBtn.hidden=true;closeInstall()});
 if(isIOS||isSafari){showInstall()}
@@ -2418,11 +2799,34 @@ installBtn.addEventListener('click',function(){
     if(p.userChoice&&p.userChoice.then){p.userChoice.then(function(c){if(c&&c.outcome==='accepted'){installBtn.hidden=true}})}
   }else{openInstall()}
 });
-instClose.addEventListener('click',closeInstall);
-instModal.addEventListener('click',function(e){if(e.target===instModal){closeInstall()}});
+instClose.addEventListener('click',function(){closeInstall(false)});
+instModal.addEventListener('click',function(e){if(e.target===instModal){closeInstall(false)}});
 document.addEventListener('keydown',function(e){
-  if(e.key==='Escape'){closePlusMenu();closeInstall();closeDrawer()}
+  if(e.key==='Escape'){closePlusMenu(false);closeInstall(false);closeDrawer(false)}
 });
+window.addEventListener('popstate',function(){
+  if(!anyOverlayOpen()){overlayPushed=false;return}
+  overlayPushed=false;
+  if(!instModal.hidden){closeInstall(true)}
+  else if(!plusMenu.hidden){closePlusMenu(true)}
+  else if(drawer.classList.contains('open')){closeDrawer(true)}
+});
+var shellEl=document.querySelector('.shell');
+function syncViewport(){
+  var vv=window.visualViewport;
+  if(vv&&shellEl){
+    if(vv.height<window.innerHeight-20){shellEl.style.height=vv.height+'px'}
+    else{shellEl.style.height=''}
+    if(vv.offsetTop>0){window.scrollTo(0,0)}
+  }
+  scrollDown();
+}
+if(window.visualViewport){
+  window.visualViewport.addEventListener('resize',syncViewport);
+  window.visualViewport.addEventListener('scroll',function(){if(window.visualViewport.offsetTop>0){window.scrollTo(0,0)}});
+}
+window.addEventListener('resize',syncViewport);
+inp.addEventListener('focus',function(){setTimeout(scrollDown,120)});
 if('serviceWorker' in navigator&&(location.protocol==='https:'||location.hostname==='localhost'||location.hostname==='127.0.0.1')){
   window.addEventListener('load',function(){try{navigator.serviceWorker.register('/sw.js').catch(function(){})}catch(e){}});
 }
@@ -8732,9 +9136,10 @@ MANIFEST_JSON = json.dumps({
     "description": "مساعد Solo Leveling الذكي للوظائف والمهارات والبرمجة والحياة اليومية، مدعوم بنموذج Gemini من Google",
     "lang": "ar",
     "dir": "rtl",
-    "start_url": "/?source=app",
+    "start_url": "/",
     "scope": "/",
     "display": "standalone",
+    "display_override": ["standalone", "minimal-ui"],
     "orientation": "any",
     "background_color": "#151515",
     "theme_color": "#151515",
@@ -8813,7 +9218,8 @@ def _parse_chat_request(content_type, raw_body):
             except Exception:
                 raise GeminiError(400, "طلب غير صالح.")
         search_flag = fields.get("search", "true").lower() != "false"
-        return fields.get("message", ""), history, file_part, search_flag
+        deep_flag = fields.get("deep", "false").lower() in ("1", "true", "yes")
+        return fields.get("message", ""), history, file_part, search_flag, fields.get("req_id", ""), deep_flag
 
     try:
         payload = json.loads(raw_body.decode("utf-8"))
@@ -8832,7 +9238,8 @@ def _parse_chat_request(content_type, raw_body):
             raise GeminiError(400, "بيانات المرفق غير صالحة.")
         file_part = (str(att_obj.get("name") or "file"), str(att_obj.get("mime") or ""), raw_att)
     search_flag = payload.get("search", True) is not False
-    return payload.get("message"), payload.get("history"), file_part, search_flag
+    deep_flag = payload.get("deep") in (True, "true", "1", 1)
+    return payload.get("message"), payload.get("history"), file_part, search_flag, payload.get("req_id", ""), deep_flag
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -8908,7 +9315,7 @@ class Handler(BaseHTTPRequestHandler):
 
         raw_body = self.rfile.read(length)
         try:
-            message, history, file_part, search_flag = _parse_chat_request(self.headers.get("Content-Type", ""), raw_body)
+            message, history, file_part, search_flag, req_id, deep_flag = _parse_chat_request(self.headers.get("Content-Type", ""), raw_body)
         except GeminiError as e:
             return self._json(e.status, {"error": e.public_message})
 
@@ -8942,17 +9349,20 @@ class Handler(BaseHTTPRequestHandler):
                     "searched": False,
                 })
 
-        want_search = USE_SEARCH and search_flag
-        if not allow_request(self._client_ip(), 1):
-            return self._json(429, {"error": "وصلت للحد المسموح من الرسائل حاليًا. جرّب بعد شوية."})
+        deep_mode = bool(deep_flag)
+        want_search = True if deep_mode else (USE_SEARCH and search_flag)
+        client_ip = self._client_ip()
+        if not _consume_quota_once(client_ip, req_id, 3 if deep_mode else 1):
+            return self._json(429, {"error": "الرسايل كترت شوية، استنى دقيقة وجرّب تاني.", "rate_limited": True})
         try:
             contents = build_contents(message, history, attachment)
-            out = ask_gemini(contents, want_search, has_media=bool(attachment and attachment["is_media"]))
+            out = ask_gemini(contents, want_search, has_media=bool(attachment and attachment["is_media"]), deep=deep_mode)
         except GeminiError as e:
             return self._json(e.status, {"error": e.public_message})
         except Exception as e:
             print("[server] unexpected: %r" % (e,), file=sys.stderr)
-            return self._json(500, {"error": "حصلت مشكلة غير متوقعة."})
+            return self._json(500, {"error": "تعذّر إتمام الطلب حاليًا."})
+        _finish_req_id(client_ip, req_id)
         self._json(200, {
             "reply": out["text"],
             "sources": out.get("sources", []),
