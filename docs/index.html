@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#151515">
+  <title>Solo Leveling</title>
+  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png">
+  <style>
+    :root {
+      --bg: #151515;
+      --surface: #1F201D;
+      --border: #3F3E3A;
+      --ring: #4A4944;
+      --text: #ECE9E1;
+      --muted: #A9A59B;
+      --accent: #178A5C;
+      --accent-soft: #6ED4AA;
+      --hover-bg: rgba(236, 233, 225, .08);
+      color-scheme: dark;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0
+    }
+
+    [hidden] {
+      display: none !important
+    }
+
+    html,
+    body {
+      height: 100%;
+      height: 100dvh;
+      background: var(--bg);
+      color: var(--text);
+    }
+
+    body {
+      font-family: 'Segoe UI', Tahoma, Arial, sans-serif;
+      font-size: 16px;
+      line-height: 1.65;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px 16px;
+      padding-top: max(20px, env(safe-area-inset-top));
+      padding-bottom: max(20px, env(safe-area-inset-bottom));
+      overflow-x: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .card {
+      width: 100%;
+      max-width: 420px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 18px;
+    }
+
+    .logo-wrap {
+      position: relative;
+      width: 112px;
+      height: 112px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 4px;
+    }
+
+    .logo-ring {
+      position: absolute;
+      inset: -10px;
+      border-radius: 32px;
+      border: 2px solid rgba(23, 138, 92, .45);
+      box-shadow: 0 0 24px rgba(23, 138, 92, .18);
+      animation: pulse-ring 2.2s ease-in-out infinite;
+      pointer-events: none;
+    }
+
+    .logo {
+      width: 96px;
+      height: 96px;
+      border-radius: 24px;
+      object-fit: cover;
+      display: block;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      position: relative;
+      z-index: 1;
+    }
+
+    h1 {
+      font-size: 24px;
+      font-weight: 700;
+      line-height: 1.35;
+      color: var(--text);
+    }
+
+    .sub {
+      font-size: 15.5px;
+      line-height: 1.75;
+      color: var(--muted);
+      max-width: 340px;
+    }
+
+    .progress-track {
+      width: 100%;
+      max-width: 260px;
+      height: 4px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      overflow: hidden;
+      position: relative;
+    }
+
+    .progress-bar {
+      position: absolute;
+      inset-block: 0;
+      inset-inline-start: -45%;
+      width: 45%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, transparent, var(--accent), var(--accent-soft), transparent);
+      animation: shimmer 1.5s ease-in-out infinite;
+    }
+
+    .status {
+      min-height: 28px;
+      font-size: 15px;
+      line-height: 1.7;
+      color: var(--muted);
+      max-width: 340px;
+    }
+
+    .status .em {
+      color: var(--accent-soft);
+      font-weight: 700;
+    }
+
+    .dots {
+      display: inline-flex;
+      gap: 2px;
+      margin-inline-start: 2px;
+    }
+
+    .dots span {
+      display: inline-block;
+      animation: dot-blink 1.4s infinite ease-in-out;
+    }
+
+    .dots span:nth-child(2) {
+      animation-delay: .2s
+    }
+
+    .dots span:nth-child(3) {
+      animation-delay: .4s
+    }
+
+    .actions {
+      width: 100%;
+      max-width: 300px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-top: 4px;
+    }
+
+    .btn {
+      width: 100%;
+      min-height: 46px;
+      border-radius: 14px;
+      padding: 10px 18px;
+      font-family: inherit;
+      font-size: 15px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      text-decoration: none;
+      cursor: pointer;
+      transition: opacity .15s, background .15s, border-color .15s;
+    }
+
+    .btn-primary {
+      border: 0;
+      background: var(--accent);
+      color: #FFFFFF;
+    }
+
+    .btn-primary:hover {
+      opacity: .92
+    }
+
+    .btn-secondary {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+    }
+
+    .btn-secondary:hover {
+      border-color: var(--ring);
+      background: var(--hover-bg)
+    }
+
+    .btn:focus-visible {
+      outline: 2px solid var(--text);
+      outline-offset: 2px
+    }
+
+    @keyframes pulse-ring {
+
+      0%,
+      100% {
+        transform: scale(.96);
+        opacity: .45
+      }
+
+      50% {
+        transform: scale(1.04);
+        opacity: .95
+      }
+    }
+
+    @keyframes shimmer {
+      0% {
+        transform: translateX(0)
+      }
+
+      100% {
+        transform: translateX(-330%)
+      }
+    }
+
+    @keyframes dot-blink {
+
+      0%,
+      80%,
+      100% {
+        opacity: .25
+      }
+
+      40% {
+        opacity: 1
+      }
+    }
+
+    @media(prefers-reduced-motion:reduce) {
+
+      .logo-ring,
+      .progress-bar,
+      .dots span {
+        animation: none !important
+      }
+
+      .btn {
+        transition: none !important
+      }
+
+      .progress-bar {
+        inset-inline-start: 0;
+        width: 100%;
+        background: var(--accent);
+        opacity: .65
+      }
+    }
+  </style>
+</head>
+
+<body>
+  <main class="card">
+    <div class="logo-wrap">
+      <div class="logo-ring" aria-hidden="true"></div>
+      <img class="logo" src="./icon-192.png" alt="شعار Solo Leveling" width="96" height="96">
+    </div>
+    <h1 id="heading">أهلاً بيك في Solo Leveling</h1>
+    <p class="sub">مساعدك الذكي لأي سؤال، وبالأخص الموارد البشرية وسوق الوظائف والمهارات.</p>
+    <div class="progress-track" id="progress" aria-hidden="true">
+      <div class="progress-bar"></div>
+    </div>
+    <p class="status" id="status" role="status" aria-live="polite"></p>
+    <div class="actions" id="actions" hidden>
+      <button class="btn btn-primary" id="retry-btn" type="button">حاول تاني</button>
+      <a class="btn btn-secondary" id="direct-link" href="https://hr-assistant-vw2d.onrender.com/">افتح التطبيق
+        مباشرة</a>
+    </div>
+  </main>
+  <script>
+    var APP_URL = "https://hr-assistant-vw2d.onrender.com";
+    var APP_NAME = "Solo Leveling";
+    var MIN_SHOW_MS = 1500;
+
+    (function () {
+      var headingEl = document.getElementById("heading");
+      var statusEl = document.getElementById("status");
+      var progressEl = document.getElementById("progress");
+      var actionsEl = document.getElementById("actions");
+      var retryBtn = document.getElementById("retry-btn");
+      var directLink = document.getElementById("direct-link");
+
+      document.title = APP_NAME;
+      headingEl.textContent = "أهلاً بيك في " + APP_NAME;
+      directLink.href = APP_URL;
+
+      var pageLoadedAt = Date.now();
+      var cycleStartedAt = pageLoadedAt;
+      var pollTimer = null;
+      var slowTimer = null;
+      var timeoutTimer = null;
+      var redirectTimer = null;
+      var activeCtrl = null;
+      var finished = false;
+      var gaveUp = false;
+      var offlinePaused = false;
+
+      function setInitialStatus() {
+        statusEl.textContent = "";
+        var em = document.createElement("strong");
+        em.className = "em";
+        em.textContent = "ثواني";
+        statusEl.appendChild(em);
+        statusEl.appendChild(document.createTextNode(" ويكون جاهز"));
+        var dots = document.createElement("span");
+        dots.className = "dots";
+        dots.setAttribute("aria-hidden", "true");
+        for (var i = 0; i < 3; i++) {
+          var s = document.createElement("span");
+          s.textContent = ".";
+          dots.appendChild(s);
+        }
+        statusEl.appendChild(dots);
+      }
+
+      function setTextStatus(text, withDots) {
+        statusEl.textContent = text;
+        if (withDots) {
+          var dots = document.createElement("span");
+          dots.className = "dots";
+          dots.setAttribute("aria-hidden", "true");
+          for (var i = 0; i < 3; i++) {
+            var s = document.createElement("span");
+            s.textContent = ".";
+            dots.appendChild(s);
+          }
+          statusEl.appendChild(dots);
+        }
+      }
+
+      function clearTimers() {
+        if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+        if (slowTimer) { clearTimeout(slowTimer); slowTimer = null; }
+        if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = null; }
+        if (redirectTimer) { clearTimeout(redirectTimer); redirectTimer = null; }
+        if (activeCtrl) { try { activeCtrl.abort(); } catch (e) { } activeCtrl = null; }
+      }
+
+      function redirectNow() {
+        finished = true;
+        clearTimers();
+        var elapsed = Date.now() - pageLoadedAt;
+        var wait = Math.max(0, MIN_SHOW_MS - elapsed);
+        if (wait === 0) {
+          location.replace(APP_URL);
+        } else {
+          redirectTimer = setTimeout(function () {
+            location.replace(APP_URL);
+          }, wait);
+        }
+      }
+
+      function scheduleThresholds() {
+        var elapsed = Date.now() - cycleStartedAt;
+        var to10 = Math.max(0, 10000 - elapsed);
+        var to90 = Math.max(0, 90000 - elapsed);
+        slowTimer = setTimeout(function () {
+          if (!finished && !gaveUp && !offlinePaused) {
+            setTextStatus("جاري استعادة الاتصال، قد تستغرق العملية بضع لحظات. يُرجى الانتظار...", false);
+          }
+        }, to10);
+        timeoutTimer = setTimeout(function () {
+          if (!finished && !offlinePaused) {
+            gaveUp = true;
+            if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+            if (activeCtrl) { try { activeCtrl.abort(); } catch (e) { } activeCtrl = null; }
+            progressEl.hidden = true;
+            actionsEl.hidden = false;
+            setTextStatus("اتأخر أكتر من المتوقع.", false);
+          }
+        }, to90);
+      }
+
+      function pollOnce() {
+        if (finished || gaveUp || offlinePaused) { return; }
+        if (navigator.onLine === false) {
+          handleOffline();
+          return;
+        }
+        var ctrl = new AbortController();
+        activeCtrl = ctrl;
+        var abortTimer = setTimeout(function () {
+          try { ctrl.abort(); } catch (e) { }
+        }, 8000);
+
+        fetch(APP_URL + "/health", { cache: "no-store", signal: ctrl.signal })
+          .then(function (resp) {
+            if (!resp || resp.status !== 200) {
+              throw new Error("http_" + (resp ? resp.status : 0));
+            }
+            return resp.json();
+          })
+          .then(function (data) {
+            clearTimeout(abortTimer);
+            if (activeCtrl === ctrl) { activeCtrl = null; }
+            if (data && data.status === "ok") {
+              redirectNow();
+            } else {
+              scheduleNextPoll();
+            }
+          })
+          .catch(function () {
+            clearTimeout(abortTimer);
+            if (activeCtrl === ctrl) { activeCtrl = null; }
+            scheduleNextPoll();
+          });
+      }
+
+      function scheduleNextPoll() {
+        if (finished || gaveUp || offlinePaused) { return; }
+        if (pollTimer) { clearTimeout(pollTimer); }
+        pollTimer = setTimeout(pollOnce, 3000);
+      }
+
+      function startCycle(resetClock) {
+        clearTimers();
+        gaveUp = false;
+        offlinePaused = false;
+        actionsEl.hidden = true;
+        progressEl.hidden = false;
+        if (resetClock) {
+          cycleStartedAt = Date.now();
+        }
+        if ((Date.now() - cycleStartedAt) >= 10000) {
+          setTextStatus("جاري استعادة الاتصال، قد تستغرق العملية بضع لحظات. يُرجى الانتظار...", false);
+        } else {
+          setInitialStatus();
+        }
+        scheduleThresholds();
+        pollOnce();
+      }
+
+      function handleOffline() {
+        if (finished) { return; }
+        offlinePaused = true;
+        if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+        if (slowTimer) { clearTimeout(slowTimer); slowTimer = null; }
+        if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = null; }
+        if (activeCtrl) { try { activeCtrl.abort(); } catch (e) { } activeCtrl = null; }
+        progressEl.hidden = true;
+        setTextStatus("مفيش إنترنت", false);
+      }
+
+      window.addEventListener("offline", handleOffline);
+      window.addEventListener("online", function () {
+        if (finished) { return; }
+        if (offlinePaused && !gaveUp) {
+          startCycle(false);
+        }
+      });
+
+      retryBtn.addEventListener("click", function () {
+        if (!finished) {
+          startCycle(true);
+        }
+      });
+
+      if (navigator.onLine === false) {
+        handleOffline();
+      } else {
+        startCycle(true);
+      }
+    })();
+  </script>
+</body>
+
+</html>
